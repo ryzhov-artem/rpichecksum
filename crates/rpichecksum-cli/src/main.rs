@@ -1,19 +1,23 @@
 use std::env;
-use std::fs::File;
-use std::io::{self, BufReader, Read};
-use std::path::Path;
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Read, Write};
+use std::path::{Component, Path, PathBuf};
 use std::process::{self, Command};
 
 use rpichecksum_core::{aarch64_crc_detected, aarch64_pmull_detected, backend, crc32c_with_seed};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const BUFFER_SIZE: usize = 1024 * 1024;
+const MANIFEST_FORMAT: &str = "rpichecksum-manifest-v1";
+const MANIFEST_ALGORITHM: &str = "crc32c";
 
 fn main() {
     let code = match run() {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("{error}");
+            if !error.message.is_empty() {
+                eprintln!("{error}");
+            }
             error.exit_code
         }
     };
@@ -35,6 +39,7 @@ fn run() -> Result<(), CliError> {
             Ok(())
         }
         "crc32c" => cmd_crc32c(&args),
+        "manifest" => cmd_manifest(&args),
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(())
@@ -71,6 +76,83 @@ fn cmd_crc32c(args: &[String]) -> Result<(), CliError> {
     Ok(())
 }
 
+fn cmd_manifest(args: &[String]) -> Result<(), CliError> {
+    let Some(subcommand) = args.first() else {
+        return Err(CliError::usage("manifest requires create or verify"));
+    };
+
+    match subcommand.as_str() {
+        "create" => cmd_manifest_create(&args[1..]),
+        "verify" => cmd_manifest_verify(&args[1..]),
+        other => Err(CliError::usage(format!(
+            "unknown manifest subcommand: {other}"
+        ))),
+    }
+}
+
+fn cmd_manifest_create(args: &[String]) -> Result<(), CliError> {
+    if args.len() != 3 || args[1] != "--output" {
+        return Err(CliError::usage(
+            "usage: rpichecksum manifest create PATH --output FILE",
+        ));
+    }
+
+    let root = fs::canonicalize(&args[0])
+        .map_err(|source| CliError::runtime(format!("{}: {source}", args[0])))?;
+    let metadata = fs::symlink_metadata(&root)
+        .map_err(|source| CliError::runtime(format!("{}: {source}", root.display())))?;
+    if !metadata.is_dir() {
+        return Err(CliError::runtime(format!(
+            "{} is not a directory",
+            root.display()
+        )));
+    }
+
+    let mut entries = collect_manifest_entries(&root)?;
+    entries.sort_by(|left, right| left.path.cmp(&right.path));
+    write_manifest(&root, &entries, Path::new(&args[2]))
+}
+
+fn cmd_manifest_verify(args: &[String]) -> Result<(), CliError> {
+    if args.len() != 1 {
+        return Err(CliError::usage("usage: rpichecksum manifest verify FILE"));
+    }
+
+    let manifest = read_manifest(Path::new(&args[0]))?;
+    let mut ok = 0usize;
+    let mut failed = 0usize;
+    let mut missing = 0usize;
+
+    for entry in &manifest.entries {
+        let full_path = manifest.root.join(&entry.path);
+        match verify_manifest_entry(&full_path, entry) {
+            VerifyResult::Ok => {
+                ok += 1;
+                println!("OK      {}", entry.path);
+            }
+            VerifyResult::Missing => {
+                missing += 1;
+                println!("MISSING {}", entry.path);
+            }
+            VerifyResult::Failed(reason) => {
+                failed += 1;
+                println!("FAILED  {}  {reason}", entry.path);
+            }
+        }
+    }
+
+    println!(
+        "summary: ok={ok} failed={failed} missing={missing} total={}",
+        manifest.entries.len()
+    );
+
+    if failed == 0 && missing == 0 {
+        Ok(())
+    } else {
+        Err(CliError::quiet(1))
+    }
+}
+
 fn checksum_file(path: &Path) -> Result<u32, CliError> {
     let file = File::open(path)
         .map_err(|source| CliError::runtime(format!("{}: {source}", path.display())))?;
@@ -91,6 +173,282 @@ fn checksum_reader<R: Read>(mut reader: R) -> Result<u32, CliError> {
 
         checksum = crc32c_with_seed(checksum, &buffer[..read]);
     }
+}
+
+fn collect_manifest_entries(root: &Path) -> Result<Vec<ManifestEntry>, CliError> {
+    let mut files = Vec::new();
+    collect_regular_files(root, root, &mut files)?;
+
+    let mut entries = Vec::with_capacity(files.len());
+    for file in files {
+        let relative = file
+            .strip_prefix(root)
+            .map_err(|source| CliError::runtime(format!("{}: {source}", file.display())))?;
+        let relative = path_to_manifest_string(relative)?;
+        let metadata = fs::metadata(&file)
+            .map_err(|source| CliError::runtime(format!("{}: {source}", file.display())))?;
+        let checksum = checksum_file(&file)?;
+
+        entries.push(ManifestEntry {
+            path: relative,
+            size: metadata.len(),
+            crc32c: format!("{checksum:08x}"),
+        });
+    }
+
+    Ok(entries)
+}
+
+fn collect_regular_files(
+    root: &Path,
+    current: &Path,
+    files: &mut Vec<PathBuf>,
+) -> Result<(), CliError> {
+    let mut children = Vec::new();
+    for entry in fs::read_dir(current)
+        .map_err(|source| CliError::runtime(format!("{}: {source}", current.display())))?
+    {
+        let entry = entry
+            .map_err(|source| CliError::runtime(format!("{}: {source}", current.display())))?;
+        children.push(entry.path());
+    }
+
+    children.sort_by(|left, right| {
+        let left = left.strip_prefix(root).unwrap_or(left);
+        let right = right.strip_prefix(root).unwrap_or(right);
+        left.cmp(right)
+    });
+
+    for path in children {
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|source| CliError::runtime(format!("{}: {source}", path.display())))?;
+        let file_type = metadata.file_type();
+
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            collect_regular_files(root, &path, files)?;
+        } else if file_type.is_file() {
+            files.push(path);
+        }
+    }
+
+    Ok(())
+}
+
+fn write_manifest(root: &Path, entries: &[ManifestEntry], output: &Path) -> Result<(), CliError> {
+    let file = File::create(output)
+        .map_err(|source| CliError::runtime(format!("{}: {source}", output.display())))?;
+    let mut writer = BufWriter::new(file);
+    let root = path_to_manifest_string(root)?;
+
+    writeln!(
+        writer,
+        "{{\"format\":\"{}\",\"algorithm\":\"{}\",\"root\":\"{}\"}}",
+        json_escape(MANIFEST_FORMAT),
+        json_escape(MANIFEST_ALGORITHM),
+        json_escape(&root)
+    )
+    .map_err(|source| CliError::runtime(format!("{}: {source}", output.display())))?;
+
+    for entry in entries {
+        writeln!(
+            writer,
+            "{{\"path\":\"{}\",\"size\":{},\"crc32c\":\"{}\"}}",
+            json_escape(&entry.path),
+            entry.size,
+            json_escape(&entry.crc32c)
+        )
+        .map_err(|source| CliError::runtime(format!("{}: {source}", output.display())))?;
+    }
+
+    writer
+        .flush()
+        .map_err(|source| CliError::runtime(format!("{}: {source}", output.display())))
+}
+
+fn read_manifest(path: &Path) -> Result<Manifest, CliError> {
+    let file = File::open(path)
+        .map_err(|source| CliError::manifest_parse(format!("{}: {source}", path.display())))?;
+    let reader = BufReader::new(file);
+    let mut lines = reader.lines();
+
+    let Some(header) = lines.next() else {
+        return Err(CliError::manifest_parse("manifest is empty"));
+    };
+    let header = header
+        .map_err(|source| CliError::manifest_parse(format!("{}: {source}", path.display())))?;
+    let header = parse_manifest_header(&header)?;
+    let mut entries = Vec::new();
+
+    for (index, line) in lines.enumerate() {
+        let line_number = index + 2;
+        let line = line.map_err(|source| {
+            CliError::manifest_parse(format!("{}:{line_number}: {source}", path.display()))
+        })?;
+        if line.trim().is_empty() {
+            return Err(CliError::manifest_parse(format!(
+                "{}:{line_number}: blank lines are not allowed",
+                path.display()
+            )));
+        }
+
+        entries.push(parse_manifest_entry(&line).map_err(|mut error| {
+            error.message = format!("{}:{line_number}: {}", path.display(), error.message);
+            error
+        })?);
+    }
+
+    Ok(Manifest {
+        root: header.root,
+        entries,
+    })
+}
+
+fn parse_manifest_header(line: &str) -> Result<ManifestHeader, CliError> {
+    let object = JsonObject::parse(line)?;
+    let format = object.required_string("format")?;
+    let algorithm = object.required_string("algorithm")?;
+    let root = object.required_string("root")?;
+
+    if format != MANIFEST_FORMAT {
+        return Err(CliError::manifest_parse(format!(
+            "unsupported manifest format: {format}"
+        )));
+    }
+    if algorithm != MANIFEST_ALGORITHM {
+        return Err(CliError::manifest_parse(format!(
+            "unsupported manifest algorithm: {algorithm}"
+        )));
+    }
+
+    let root = PathBuf::from(root);
+    if !root.is_absolute() {
+        return Err(CliError::manifest_parse(
+            "manifest root must be an absolute path",
+        ));
+    }
+
+    Ok(ManifestHeader { root })
+}
+
+fn parse_manifest_entry(line: &str) -> Result<ManifestEntry, CliError> {
+    let object = JsonObject::parse(line)?;
+    let path = object.required_string("path")?;
+    validate_manifest_relative_path(&path)?;
+    let size = object.required_u64("size")?;
+    let crc32c = object.required_string("crc32c")?;
+    validate_crc32c_hex(&crc32c)?;
+
+    Ok(ManifestEntry {
+        path: path.to_owned(),
+        size,
+        crc32c: crc32c.to_owned(),
+    })
+}
+
+fn verify_manifest_entry(path: &Path, entry: &ManifestEntry) -> VerifyResult {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return VerifyResult::Missing,
+        Err(error) => return VerifyResult::Failed(format!("metadata error: {error}")),
+    };
+
+    if metadata.file_type().is_symlink() {
+        return VerifyResult::Failed("is a symlink".to_owned());
+    }
+    if !metadata.is_file() {
+        return VerifyResult::Failed("is not a regular file".to_owned());
+    }
+    if metadata.len() != entry.size {
+        return VerifyResult::Failed(format!(
+            "size expected {} got {}",
+            entry.size,
+            metadata.len()
+        ));
+    }
+
+    let Ok(checksum) = checksum_file(path) else {
+        return VerifyResult::Failed("could not read file".to_owned());
+    };
+    let actual = format!("{checksum:08x}");
+
+    if actual != entry.crc32c {
+        VerifyResult::Failed(format!("crc32c expected {} got {actual}", entry.crc32c))
+    } else {
+        VerifyResult::Ok
+    }
+}
+
+fn validate_manifest_relative_path(path: &str) -> Result<(), CliError> {
+    if path.is_empty() {
+        return Err(CliError::manifest_parse("manifest path must not be empty"));
+    }
+
+    let path = Path::new(path);
+    if path.is_absolute() {
+        return Err(CliError::manifest_parse("manifest path must be relative"));
+    }
+
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => {}
+            Component::CurDir => {
+                return Err(CliError::manifest_parse(
+                    "manifest path must not contain current directory components",
+                ));
+            }
+            Component::ParentDir => {
+                return Err(CliError::manifest_parse(
+                    "manifest path must not contain parent components",
+                ));
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(CliError::manifest_parse("manifest path must be relative"));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_crc32c_hex(value: &str) -> Result<(), CliError> {
+    if value.len() == 8 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Ok(())
+    } else {
+        Err(CliError::manifest_parse(
+            "crc32c must be exactly 8 hexadecimal characters",
+        ))
+    }
+}
+
+fn path_to_manifest_string(path: &Path) -> Result<String, CliError> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| CliError::runtime(format!("{} is not valid UTF-8", path.display())))
+}
+
+fn json_escape(value: &str) -> String {
+    let mut escaped = String::new();
+
+    for character in value.chars() {
+        match character {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            '\u{08}' => escaped.push_str("\\b"),
+            '\u{0c}' => escaped.push_str("\\f"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            character if character < ' ' => {
+                escaped.push_str(&format!("\\u{:04x}", character as u32));
+            }
+            character => escaped.push(character),
+        }
+    }
+
+    escaped
 }
 
 fn require_no_extra_args(args: &[String], command: &str) -> Result<(), CliError> {
@@ -127,6 +485,8 @@ fn print_usage() {
     println!("  rpichecksum info");
     println!("  rpichecksum crc32c FILE...");
     println!("  rpichecksum crc32c -");
+    println!("  rpichecksum manifest create PATH --output FILE");
+    println!("  rpichecksum manifest verify FILE");
 }
 
 #[derive(Debug)]
@@ -149,10 +509,269 @@ impl CliError {
             message: message.into(),
         }
     }
+
+    fn manifest_parse(message: impl Into<String>) -> Self {
+        Self {
+            exit_code: 2,
+            message: message.into(),
+        }
+    }
+
+    fn quiet(exit_code: i32) -> Self {
+        Self {
+            exit_code,
+            message: String::new(),
+        }
+    }
 }
 
 impl std::fmt::Display for CliError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "{}", self.message)
+    }
+}
+
+#[derive(Debug)]
+struct Manifest {
+    root: PathBuf,
+    entries: Vec<ManifestEntry>,
+}
+
+#[derive(Debug)]
+struct ManifestHeader {
+    root: PathBuf,
+}
+
+#[derive(Debug)]
+struct ManifestEntry {
+    path: String,
+    size: u64,
+    crc32c: String,
+}
+
+#[derive(Debug)]
+enum VerifyResult {
+    Ok,
+    Missing,
+    Failed(String),
+}
+
+#[derive(Debug)]
+struct JsonObject<'a> {
+    entries: Vec<(String, JsonValue<'a>)>,
+}
+
+#[derive(Debug)]
+enum JsonValue<'a> {
+    String(String),
+    Number(&'a str),
+}
+
+impl<'a> JsonObject<'a> {
+    fn parse(input: &'a str) -> Result<Self, CliError> {
+        let mut parser = JsonParser { input, offset: 0 };
+        parser.parse_object()
+    }
+
+    fn required_string(&self, key: &str) -> Result<&str, CliError> {
+        match self.get(key) {
+            Some(JsonValue::String(value)) => Ok(value),
+            Some(_) => Err(CliError::manifest_parse(format!(
+                "{key} must be a JSON string"
+            ))),
+            None => Err(CliError::manifest_parse(format!("missing {key}"))),
+        }
+    }
+
+    fn required_u64(&self, key: &str) -> Result<u64, CliError> {
+        match self.get(key) {
+            Some(JsonValue::Number(value)) => value
+                .parse()
+                .map_err(|_| CliError::manifest_parse(format!("{key} must be a u64"))),
+            Some(_) => Err(CliError::manifest_parse(format!(
+                "{key} must be a JSON number"
+            ))),
+            None => Err(CliError::manifest_parse(format!("missing {key}"))),
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<&JsonValue<'a>> {
+        self.entries
+            .iter()
+            .find(|(entry_key, _)| entry_key == key)
+            .map(|(_, value)| value)
+    }
+}
+
+struct JsonParser<'a> {
+    input: &'a str,
+    offset: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn parse_object(&mut self) -> Result<JsonObject<'a>, CliError> {
+        self.skip_whitespace();
+        self.expect_byte(b'{')?;
+        let mut entries = Vec::new();
+
+        loop {
+            self.skip_whitespace();
+            if self.consume_byte(b'}') {
+                break;
+            }
+
+            let key = self.parse_string()?;
+            self.skip_whitespace();
+            self.expect_byte(b':')?;
+            self.skip_whitespace();
+            let value = self.parse_value()?;
+            entries.push((key, value));
+
+            self.skip_whitespace();
+            if self.consume_byte(b',') {
+                continue;
+            }
+            self.expect_byte(b'}')?;
+            break;
+        }
+
+        self.skip_whitespace();
+        if self.offset != self.input.len() {
+            return Err(CliError::manifest_parse("trailing data after JSON object"));
+        }
+
+        Ok(JsonObject { entries })
+    }
+
+    fn parse_value(&mut self) -> Result<JsonValue<'a>, CliError> {
+        match self.peek_byte() {
+            Some(b'"') => Ok(JsonValue::String(self.parse_string()?)),
+            Some(byte) if byte.is_ascii_digit() => Ok(JsonValue::Number(self.parse_number()?)),
+            _ => Err(CliError::manifest_parse("unsupported JSON value")),
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, CliError> {
+        self.expect_byte(b'"')?;
+        let mut value = String::new();
+
+        while let Some(byte) = self.next_byte() {
+            match byte {
+                b'"' => return Ok(value),
+                b'\\' => value.push(self.parse_escape()?),
+                byte if byte < 0x20 => {
+                    return Err(CliError::manifest_parse("control character in JSON string"));
+                }
+                _ => {
+                    let start = self.offset - 1;
+                    let character = self.input[start..]
+                        .chars()
+                        .next()
+                        .ok_or_else(|| CliError::manifest_parse("invalid UTF-8 string"))?;
+                    self.offset = start + character.len_utf8();
+                    value.push(character);
+                }
+            }
+        }
+
+        Err(CliError::manifest_parse("unterminated JSON string"))
+    }
+
+    fn parse_escape(&mut self) -> Result<char, CliError> {
+        match self.next_byte() {
+            Some(b'"') => Ok('"'),
+            Some(b'\\') => Ok('\\'),
+            Some(b'/') => Ok('/'),
+            Some(b'b') => Ok('\u{08}'),
+            Some(b'f') => Ok('\u{0c}'),
+            Some(b'n') => Ok('\n'),
+            Some(b'r') => Ok('\r'),
+            Some(b't') => Ok('\t'),
+            Some(b'u') => self.parse_unicode_escape(),
+            _ => Err(CliError::manifest_parse("invalid JSON escape")),
+        }
+    }
+
+    fn parse_unicode_escape(&mut self) -> Result<char, CliError> {
+        let mut value = 0u32;
+
+        for _ in 0..4 {
+            let Some(byte) = self.next_byte() else {
+                return Err(CliError::manifest_parse("unterminated unicode escape"));
+            };
+            let Some(digit) = (byte as char).to_digit(16) else {
+                return Err(CliError::manifest_parse("invalid unicode escape"));
+            };
+            value = (value << 4) | digit;
+        }
+
+        char::from_u32(value).ok_or_else(|| CliError::manifest_parse("invalid unicode scalar"))
+    }
+
+    fn parse_number(&mut self) -> Result<&'a str, CliError> {
+        let start = self.offset;
+        while matches!(self.peek_byte(), Some(byte) if byte.is_ascii_digit()) {
+            self.offset += 1;
+        }
+
+        Ok(&self.input[start..self.offset])
+    }
+
+    fn skip_whitespace(&mut self) {
+        while matches!(self.peek_byte(), Some(b' ' | b'\n' | b'\r' | b'\t')) {
+            self.offset += 1;
+        }
+    }
+
+    fn expect_byte(&mut self, expected: u8) -> Result<(), CliError> {
+        match self.next_byte() {
+            Some(byte) if byte == expected => Ok(()),
+            _ => Err(CliError::manifest_parse(format!(
+                "expected '{}'",
+                expected as char
+            ))),
+        }
+    }
+
+    fn consume_byte(&mut self, expected: u8) -> bool {
+        if self.peek_byte() == Some(expected) {
+            self.offset += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn peek_byte(&self) -> Option<u8> {
+        self.input.as_bytes().get(self.offset).copied()
+    }
+
+    fn next_byte(&mut self) -> Option<u8> {
+        let byte = self.peek_byte()?;
+        self.offset += 1;
+        Some(byte)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_escape_round_trips_manifest_string_values() {
+        let escaped = json_escape("quote\" slash\\ newline\n");
+        let line = format!("{{\"value\":\"{escaped}\"}}");
+        let object = JsonObject::parse(&line).unwrap();
+        assert_eq!(
+            object.required_string("value").unwrap(),
+            "quote\" slash\\ newline\n"
+        );
+    }
+
+    #[test]
+    fn manifest_rejects_parent_paths() {
+        let error = parse_manifest_entry("{\"path\":\"../x\",\"size\":1,\"crc32c\":\"00000000\"}")
+            .unwrap_err();
+        assert_eq!(error.exit_code, 2);
     }
 }
