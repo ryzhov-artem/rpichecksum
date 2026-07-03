@@ -3,6 +3,7 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{self, Command};
+use std::time::Instant;
 
 use rpichecksum_core::{aarch64_crc_detected, aarch64_pmull_detected, backend, crc32c_with_seed};
 
@@ -40,6 +41,7 @@ fn run() -> Result<(), CliError> {
         }
         "crc32c" => cmd_crc32c(&args),
         "manifest" => cmd_manifest(&args),
+        "bench" => cmd_bench(&args),
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(())
@@ -151,6 +153,95 @@ fn cmd_manifest_verify(args: &[String]) -> Result<(), CliError> {
     } else {
         Err(CliError::quiet(1))
     }
+}
+
+fn cmd_bench(args: &[String]) -> Result<(), CliError> {
+    let bench = parse_bench_args(args)?;
+    let buffer = deterministic_buffer(bench.size)?;
+    let started = Instant::now();
+    let mut checksum = 0;
+
+    for _ in 0..bench.iterations {
+        checksum = crc32c_with_seed(checksum, &buffer);
+    }
+
+    let elapsed = started.elapsed();
+    let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
+    let bytes_processed = bench.size as f64 * bench.iterations as f64;
+    let throughput_mib_s = if elapsed.as_secs_f64() > 0.0 {
+        bytes_processed / (1024.0 * 1024.0) / elapsed.as_secs_f64()
+    } else {
+        0.0
+    };
+
+    println!("backend: {:?}", backend());
+    println!("size: {}", bench.size);
+    println!("iterations: {}", bench.iterations);
+    println!("checksum: {checksum:08x}");
+    println!("elapsed_ms: {elapsed_ms:.3}");
+    println!("throughput_mib_s: {throughput_mib_s:.3}");
+
+    Ok(())
+}
+
+fn parse_bench_args(args: &[String]) -> Result<BenchArgs, CliError> {
+    let mut size = None;
+    let mut iterations = None;
+    let mut index = 0;
+
+    while index < args.len() {
+        match args[index].as_str() {
+            "--size" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    return Err(CliError::usage("bench --size requires a value"));
+                };
+                size = Some(parse_usize(value, "size")?);
+            }
+            "--iterations" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    return Err(CliError::usage("bench --iterations requires a value"));
+                };
+                iterations = Some(parse_u64(value, "iterations")?);
+            }
+            other => return Err(CliError::usage(format!("unknown bench argument: {other}"))),
+        }
+
+        index += 1;
+    }
+
+    Ok(BenchArgs {
+        size: size.ok_or_else(|| CliError::usage("bench requires --size BYTES"))?,
+        iterations: iterations.ok_or_else(|| CliError::usage("bench requires --iterations N"))?,
+    })
+}
+
+fn deterministic_buffer(size: usize) -> Result<Vec<u8>, CliError> {
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(size)
+        .map_err(|_| CliError::runtime(format!("could not allocate {size} bytes")))?;
+
+    let mut value = 0x6d2b_79f5u32;
+    for _ in 0..size {
+        value = value.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        buffer.push((value >> 24) as u8);
+    }
+
+    Ok(buffer)
+}
+
+fn parse_usize(value: &str, label: &str) -> Result<usize, CliError> {
+    value
+        .parse()
+        .map_err(|_| CliError::usage(format!("{label} must be a non-negative integer")))
+}
+
+fn parse_u64(value: &str, label: &str) -> Result<u64, CliError> {
+    value
+        .parse()
+        .map_err(|_| CliError::usage(format!("{label} must be a non-negative integer")))
 }
 
 fn checksum_file(path: &Path) -> Result<u32, CliError> {
@@ -487,6 +578,7 @@ fn print_usage() {
     println!("  rpichecksum crc32c -");
     println!("  rpichecksum manifest create PATH --output FILE");
     println!("  rpichecksum manifest verify FILE");
+    println!("  rpichecksum bench --size BYTES --iterations N");
 }
 
 #[derive(Debug)]
@@ -554,6 +646,12 @@ enum VerifyResult {
     Ok,
     Missing,
     Failed(String),
+}
+
+#[derive(Debug)]
+struct BenchArgs {
+    size: usize,
+    iterations: u64,
 }
 
 #[derive(Debug)]
