@@ -2,9 +2,23 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(rpichecksum_aarch64_crc_c)");
     println!("cargo:rerun-if-changed=c/rpichecksum_crc32c.h");
     println!("cargo:rerun-if-changed=c/crc32c_scalar.c");
+    println!("cargo:rerun-if-changed=c/crc32c_aarch64.c");
 
     cc::Build::new()
         .include("c")
         .file("c/crc32c_scalar.c")
         .compile("rpichecksum_crc32c_scalar");
+
+    if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64")
+        && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
+    {
+        let mut build = cc::Build::new();
+        build.include("c").file("c/crc32c_aarch64.c");
+        build.flag_if_supported("-march=armv8-a+crc");
+
+        match build.try_compile("rpichecksum_crc32c_aarch64") {
+            Ok(()) => println!("cargo:rustc-cfg=rpichecksum_aarch64_crc_c"),
+            Err(error) => println!("cargo:warning=AArch64 CRC32C C backend disabled: {error}"),
+        }
+    }
 }

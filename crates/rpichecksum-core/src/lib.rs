@@ -8,12 +8,20 @@ extern "C" {
     fn rpichecksum_crc32c_scalar(seed: u32, data: *const u8, len: usize) -> u32;
 }
 
+#[cfg(rpichecksum_aarch64_crc_c)]
+extern "C" {
+    fn rpichecksum_crc32c_aarch64(seed: u32, data: *const u8, len: usize) -> u32;
+}
+
 pub fn crc32c(bytes: &[u8]) -> u32 {
     crc32c_with_seed(0, bytes)
 }
 
 pub fn crc32c_with_seed(seed: u32, bytes: &[u8]) -> u32 {
-    crc32c_scalar_reference_with_seed(seed, bytes)
+    match backend() {
+        Crc32cBackend::Scalar => crc32c_scalar_reference_with_seed(seed, bytes),
+        Crc32cBackend::Aarch64Crc => crc32c_aarch64_with_seed(seed, bytes),
+    }
 }
 
 pub fn crc32c_scalar_reference(bytes: &[u8]) -> u32 {
@@ -25,7 +33,49 @@ pub fn crc32c_scalar_reference_with_seed(seed: u32, bytes: &[u8]) -> u32 {
 }
 
 pub fn backend() -> Crc32cBackend {
+    if aarch64_crc_runtime_available() {
+        return Crc32cBackend::Aarch64Crc;
+    }
+
     Crc32cBackend::Scalar
+}
+
+#[cfg(rpichecksum_aarch64_crc_c)]
+fn crc32c_aarch64_with_seed(seed: u32, bytes: &[u8]) -> u32 {
+    unsafe { rpichecksum_crc32c_aarch64(seed, bytes.as_ptr(), bytes.len()) }
+}
+
+#[cfg(not(rpichecksum_aarch64_crc_c))]
+fn crc32c_aarch64_with_seed(_seed: u32, _bytes: &[u8]) -> u32 {
+    unreachable!("AArch64 CRC backend is not compiled")
+}
+
+pub fn aarch64_crc_runtime_available() -> bool {
+    aarch64_crc_compiled() && aarch64_crc_detected()
+}
+
+pub fn aarch64_crc_compiled() -> bool {
+    cfg!(rpichecksum_aarch64_crc_c)
+}
+
+#[cfg(target_arch = "aarch64")]
+pub fn aarch64_crc_detected() -> bool {
+    std::arch::is_aarch64_feature_detected!("crc")
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+pub fn aarch64_crc_detected() -> bool {
+    false
+}
+
+#[cfg(target_arch = "aarch64")]
+pub fn aarch64_pmull_detected() -> bool {
+    std::arch::is_aarch64_feature_detected!("pmull")
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+pub fn aarch64_pmull_detected() -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -76,6 +126,16 @@ mod tests {
         for input in inputs {
             assert_eq!(crc32c(input), crc32c_scalar_reference(input));
         }
+    }
+
+    #[test]
+    fn public_backend_matches_scalar_reference() {
+        let data = deterministic_bytes(8192);
+        assert_eq!(crc32c(&data), crc32c_scalar_reference(&data));
+        assert_eq!(
+            crc32c_with_seed(0x1234_abcd, &data),
+            crc32c_scalar_reference_with_seed(0x1234_abcd, &data)
+        );
     }
 
     #[test]
