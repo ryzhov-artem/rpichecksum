@@ -4,6 +4,34 @@ pub enum Crc32cBackend {
     Aarch64Crc,
 }
 
+impl Crc32cBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Scalar => "scalar",
+            Self::Aarch64Crc => "aarch64-crc",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BackendOverride {
+    Auto,
+    Scalar,
+    Aarch64Crc,
+}
+
+impl BackendOverride {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Scalar => "scalar",
+            Self::Aarch64Crc => "aarch64-crc",
+        }
+    }
+}
+
+pub const BACKEND_ENV: &str = "RPICHECKSUM_BACKEND";
+
 extern "C" {
     fn rpichecksum_crc32c_scalar(seed: u32, data: *const u8, len: usize) -> u32;
 }
@@ -18,9 +46,20 @@ pub fn crc32c(bytes: &[u8]) -> u32 {
 }
 
 pub fn crc32c_with_seed(seed: u32, bytes: &[u8]) -> u32 {
-    match backend() {
+    crc32c_with_seed_and_backend(seed, bytes, backend())
+}
+
+pub fn crc32c_with_backend(bytes: &[u8], backend: Crc32cBackend) -> u32 {
+    crc32c_with_seed_and_backend(0, bytes, backend)
+}
+
+pub fn crc32c_with_seed_and_backend(seed: u32, bytes: &[u8], backend: Crc32cBackend) -> u32 {
+    match backend {
         Crc32cBackend::Scalar => crc32c_scalar_reference_with_seed(seed, bytes),
-        Crc32cBackend::Aarch64Crc => crc32c_aarch64_with_seed(seed, bytes),
+        Crc32cBackend::Aarch64Crc if aarch64_crc_runtime_available() => {
+            crc32c_aarch64_with_seed(seed, bytes)
+        }
+        Crc32cBackend::Aarch64Crc => crc32c_scalar_reference_with_seed(seed, bytes),
     }
 }
 
@@ -33,11 +72,29 @@ pub fn crc32c_scalar_reference_with_seed(seed: u32, bytes: &[u8]) -> u32 {
 }
 
 pub fn backend() -> Crc32cBackend {
-    if aarch64_crc_runtime_available() {
-        return Crc32cBackend::Aarch64Crc;
+    match backend_override() {
+        BackendOverride::Auto => detected_backend(),
+        BackendOverride::Scalar => Crc32cBackend::Scalar,
+        BackendOverride::Aarch64Crc => {
+            if aarch64_crc_runtime_available() {
+                Crc32cBackend::Aarch64Crc
+            } else {
+                Crc32cBackend::Scalar
+            }
+        }
     }
+}
 
-    Crc32cBackend::Scalar
+pub fn detected_backend() -> Crc32cBackend {
+    if aarch64_crc_runtime_available() {
+        Crc32cBackend::Aarch64Crc
+    } else {
+        Crc32cBackend::Scalar
+    }
+}
+
+pub fn environment_override() -> &'static str {
+    backend_override().as_str()
 }
 
 #[cfg(rpichecksum_aarch64_crc_c)]
@@ -76,6 +133,22 @@ pub fn aarch64_pmull_detected() -> bool {
 #[cfg(not(target_arch = "aarch64"))]
 pub fn aarch64_pmull_detected() -> bool {
     false
+}
+
+fn backend_override() -> BackendOverride {
+    std::env::var(BACKEND_ENV)
+        .ok()
+        .and_then(|value| parse_backend_override(&value))
+        .unwrap_or(BackendOverride::Auto)
+}
+
+fn parse_backend_override(value: &str) -> Option<BackendOverride> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => Some(BackendOverride::Auto),
+        "scalar" => Some(BackendOverride::Scalar),
+        "aarch64-crc" => Some(BackendOverride::Aarch64Crc),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -160,5 +233,33 @@ mod tests {
                 "offset={offset}"
             );
         }
+    }
+
+    #[test]
+    fn backend_override_parser_accepts_supported_values() {
+        assert_eq!(parse_backend_override("auto"), Some(BackendOverride::Auto));
+        assert_eq!(parse_backend_override("AUTO"), Some(BackendOverride::Auto));
+        assert_eq!(
+            parse_backend_override(" scalar "),
+            Some(BackendOverride::Scalar)
+        );
+        assert_eq!(
+            parse_backend_override("aarch64-crc"),
+            Some(BackendOverride::Aarch64Crc)
+        );
+        assert_eq!(parse_backend_override("hardware"), None);
+    }
+
+    #[test]
+    fn explicit_backends_match_scalar_reference() {
+        let data = deterministic_bytes(257);
+        assert_eq!(
+            crc32c_with_backend(&data, Crc32cBackend::Scalar),
+            crc32c_scalar_reference(&data)
+        );
+        assert_eq!(
+            crc32c_with_backend(&data, Crc32cBackend::Aarch64Crc),
+            crc32c_scalar_reference(&data)
+        );
     }
 }

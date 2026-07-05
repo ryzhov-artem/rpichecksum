@@ -2,7 +2,7 @@
 
 `rpichecksum` is a Raspberry Pi optimized checksum and integrity CLI utility.
 
-Version 0.1.0 focuses on CRC32C checksums, a safe Rust API, a small CLI, and
+Version 0.1.1 focuses on CRC32C checksums, a safe Rust API, a small CLI, and
 simple local `.deb` packaging for arm64.
 
 ## What CRC32C Is
@@ -12,7 +12,7 @@ detecting accidental data corruption such as storage, transfer, or memory
 errors. It is not a cryptographic integrity mechanism and does not protect
 against malicious tampering.
 
-`rpichecksum` v0.1.0 does not implement a MAC. Keyed integrity with
+`rpichecksum` v0.1.1 does not implement a MAC. Keyed integrity with
 HMAC-SHA256 or BLAKE3 keyed mode is planned for v0.2.
 
 ## Backend
@@ -26,6 +26,21 @@ The core Rust API accepts safe `&[u8]` inputs and dispatches at runtime:
 On Raspberry Pi 5, the expected backend is `Aarch64Crc`. v0.1 uses the ARM CRC
 instructions. PMULL may be detected and reported by `info`, but PMULL is not
 used in v0.1.
+
+For comparison testing, the runtime backend can be overridden:
+
+```sh
+RPICHECKSUM_BACKEND=auto rpichecksum info
+RPICHECKSUM_BACKEND=scalar rpichecksum crc32c README.md
+RPICHECKSUM_BACKEND=aarch64-crc rpichecksum bench --size 1048576 --iterations 1024
+```
+
+Supported values:
+
+- `auto` selects the detected best backend.
+- `scalar` forces the portable scalar implementation.
+- `aarch64-crc` requests the AArch64 CRC backend and falls back to scalar if the
+  CPU or binary does not support it.
 
 ## CLI
 
@@ -64,6 +79,13 @@ Run a benchmark:
 
 ```sh
 rpichecksum bench --size 1048576 --iterations 1024
+```
+
+Compare detected hardware dispatch against the scalar implementation on the
+same machine:
+
+```sh
+rpichecksum bench --size 1048576 --iterations 1024 --compare
 ```
 
 ## Manifest Format

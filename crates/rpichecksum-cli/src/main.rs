@@ -5,7 +5,10 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{self, Command};
 use std::time::Instant;
 
-use rpichecksum_core::{aarch64_crc_detected, aarch64_pmull_detected, backend, crc32c_with_seed};
+use rpichecksum_core::{
+    aarch64_crc_detected, aarch64_pmull_detected, backend, crc32c_with_seed,
+    crc32c_with_seed_and_backend, detected_backend, environment_override, Crc32cBackend,
+};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const BUFFER_SIZE: usize = 1024 * 1024;
@@ -54,6 +57,7 @@ fn cmd_info() {
     println!("rpichecksum {VERSION}");
     println!("arch: {}", env::consts::ARCH);
     println!("crc32c_backend: {:?}", backend());
+    println!("backend_override: {}", environment_override());
     println!("aarch64_crc: {}", yes_no(aarch64_crc_detected()));
     println!("aarch64_pmull: {}", yes_no(aarch64_pmull_detected()));
     println!("deb_arch: {}", deb_arch());
@@ -158,28 +162,24 @@ fn cmd_manifest_verify(args: &[String]) -> Result<(), CliError> {
 fn cmd_bench(args: &[String]) -> Result<(), CliError> {
     let bench = parse_bench_args(args)?;
     let buffer = deterministic_buffer(bench.size)?;
-    let started = Instant::now();
-    let mut checksum = 0;
+    if bench.compare {
+        let auto = run_bench_case("auto", detected_backend(), &buffer, bench.iterations);
+        let scalar = run_bench_case("scalar", Crc32cBackend::Scalar, &buffer, bench.iterations);
 
-    for _ in 0..bench.iterations {
-        checksum = crc32c_with_seed(checksum, &buffer);
-    }
-
-    let elapsed = started.elapsed();
-    let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
-    let bytes_processed = bench.size as f64 * bench.iterations as f64;
-    let throughput_mib_s = if elapsed.as_secs_f64() > 0.0 {
-        bytes_processed / (1024.0 * 1024.0) / elapsed.as_secs_f64()
+        print_bench_result(&auto);
+        println!();
+        print_bench_result(&scalar);
+        if scalar.throughput_mib_s > 0.0 {
+            println!();
+            println!(
+                "speedup_auto_vs_scalar: {:.3}",
+                auto.throughput_mib_s / scalar.throughput_mib_s
+            );
+        }
     } else {
-        0.0
-    };
-
-    println!("backend: {:?}", backend());
-    println!("size: {}", bench.size);
-    println!("iterations: {}", bench.iterations);
-    println!("checksum: {checksum:08x}");
-    println!("elapsed_ms: {elapsed_ms:.3}");
-    println!("throughput_mib_s: {throughput_mib_s:.3}");
+        let result = run_bench_case("configured", backend(), &buffer, bench.iterations);
+        print_bench_result(&result);
+    }
 
     Ok(())
 }
@@ -187,10 +187,14 @@ fn cmd_bench(args: &[String]) -> Result<(), CliError> {
 fn parse_bench_args(args: &[String]) -> Result<BenchArgs, CliError> {
     let mut size = None;
     let mut iterations = None;
+    let mut compare = false;
     let mut index = 0;
 
     while index < args.len() {
         match args[index].as_str() {
+            "--compare" => {
+                compare = true;
+            }
             "--size" => {
                 index += 1;
                 let Some(value) = args.get(index) else {
@@ -214,7 +218,51 @@ fn parse_bench_args(args: &[String]) -> Result<BenchArgs, CliError> {
     Ok(BenchArgs {
         size: size.ok_or_else(|| CliError::usage("bench requires --size BYTES"))?,
         iterations: iterations.ok_or_else(|| CliError::usage("bench requires --iterations N"))?,
+        compare,
     })
+}
+
+fn run_bench_case(
+    label: &'static str,
+    backend: Crc32cBackend,
+    buffer: &[u8],
+    iterations: u64,
+) -> BenchResult {
+    let started = Instant::now();
+    let mut checksum = 0;
+
+    for _ in 0..iterations {
+        checksum = crc32c_with_seed_and_backend(checksum, buffer, backend);
+    }
+
+    let elapsed = started.elapsed();
+    let bytes_processed = buffer.len() as f64 * iterations as f64;
+    let throughput_mib_s = if elapsed.as_secs_f64() > 0.0 {
+        bytes_processed / (1024.0 * 1024.0) / elapsed.as_secs_f64()
+    } else {
+        0.0
+    };
+
+    BenchResult {
+        label,
+        backend,
+        size: buffer.len(),
+        iterations,
+        checksum,
+        elapsed_ms: elapsed.as_secs_f64() * 1000.0,
+        throughput_mib_s,
+    }
+}
+
+fn print_bench_result(result: &BenchResult) {
+    println!("case: {}", result.label);
+    println!("backend: {:?}", result.backend);
+    println!("backend_name: {}", result.backend.as_str());
+    println!("size: {}", result.size);
+    println!("iterations: {}", result.iterations);
+    println!("checksum: {:08x}", result.checksum);
+    println!("elapsed_ms: {:.3}", result.elapsed_ms);
+    println!("throughput_mib_s: {:.3}", result.throughput_mib_s);
 }
 
 fn deterministic_buffer(size: usize) -> Result<Vec<u8>, CliError> {
@@ -578,7 +626,7 @@ fn print_usage() {
     println!("  rpichecksum crc32c -");
     println!("  rpichecksum manifest create PATH --output FILE");
     println!("  rpichecksum manifest verify FILE");
-    println!("  rpichecksum bench --size BYTES --iterations N");
+    println!("  rpichecksum bench --size BYTES --iterations N [--compare]");
 }
 
 #[derive(Debug)]
@@ -652,6 +700,18 @@ enum VerifyResult {
 struct BenchArgs {
     size: usize,
     iterations: u64,
+    compare: bool,
+}
+
+#[derive(Debug)]
+struct BenchResult {
+    label: &'static str,
+    backend: Crc32cBackend,
+    size: usize,
+    iterations: u64,
+    checksum: u32,
+    elapsed_ms: f64,
+    throughput_mib_s: f64,
 }
 
 #[derive(Debug)]
@@ -871,5 +931,20 @@ mod tests {
         let error = parse_manifest_entry("{\"path\":\"../x\",\"size\":1,\"crc32c\":\"00000000\"}")
             .unwrap_err();
         assert_eq!(error.exit_code, 2);
+    }
+
+    #[test]
+    fn bench_parser_accepts_compare() {
+        let args = parse_bench_args(&[
+            "--size".to_owned(),
+            "1024".to_owned(),
+            "--iterations".to_owned(),
+            "10".to_owned(),
+            "--compare".to_owned(),
+        ])
+        .unwrap();
+        assert_eq!(args.size, 1024);
+        assert_eq!(args.iterations, 10);
+        assert!(args.compare);
     }
 }
