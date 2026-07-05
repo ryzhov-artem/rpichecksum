@@ -2,7 +2,7 @@
 
 `rpichecksum` is a Raspberry Pi optimized checksum and integrity CLI utility.
 
-Version 0.1.1 focuses on CRC32C checksums, a safe Rust API, a small CLI, and
+Version 0.1.2 focuses on CRC32C checksums, a safe Rust API, a small CLI, and
 simple local `.deb` packaging for arm64.
 
 ## What CRC32C Is
@@ -12,7 +12,7 @@ detecting accidental data corruption such as storage, transfer, or memory
 errors. It is not a cryptographic integrity mechanism and does not protect
 against malicious tampering.
 
-`rpichecksum` v0.1.1 does not implement a MAC. Keyed integrity with
+`rpichecksum` v0.1.2 does not implement a MAC. Keyed integrity with
 HMAC-SHA256 or BLAKE3 keyed mode is planned for v0.2.
 
 ## Backend
@@ -106,6 +106,20 @@ Each following line records one regular file:
 reads that root and verifies every file path relative to it. v0.1 does not
 follow symlinks. Symlinks are ignored during manifest creation, and a manifest
 entry that resolves to a symlink during verification is reported as failed.
+
+The manifest output file must be outside the scanned root. This prevents a
+create operation from accidentally including an existing manifest from the same
+directory tree. For example, use:
+
+```sh
+rpichecksum manifest create ./data --output ./data.rpichecksum.jsonl
+```
+
+instead of writing `./data/manifest.jsonl`.
+
+Manifest paths must be valid UTF-8 in v0.1.x. Non-UTF-8 filesystem names are
+reported as errors during manifest creation. This keeps the JSON Lines format
+simple and portable while the package is still young.
 
 Verification exits with:
 

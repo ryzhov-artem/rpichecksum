@@ -114,9 +114,12 @@ fn cmd_manifest_create(args: &[String]) -> Result<(), CliError> {
         )));
     }
 
+    let output = resolve_manifest_output_path(Path::new(&args[2]))?;
+    ensure_manifest_output_outside_root(&root, &output)?;
+
     let mut entries = collect_manifest_entries(&root)?;
     entries.sort_by(|left, right| left.path.cmp(&right.path));
-    write_manifest(&root, &entries, Path::new(&args[2]))
+    write_manifest(&root, &entries, &output)
 }
 
 fn cmd_manifest_verify(args: &[String]) -> Result<(), CliError> {
@@ -371,6 +374,47 @@ fn collect_regular_files(
         } else if file_type.is_file() {
             files.push(path);
         }
+    }
+
+    Ok(())
+}
+
+fn resolve_manifest_output_path(output: &Path) -> Result<PathBuf, CliError> {
+    if output.as_os_str().is_empty() {
+        return Err(CliError::runtime("manifest output path must not be empty"));
+    }
+
+    if let Ok(metadata) = fs::symlink_metadata(output) {
+        if metadata.file_type().is_symlink() {
+            return Err(CliError::runtime(format!(
+                "manifest output must not be a symlink: {}",
+                output.display()
+            )));
+        }
+
+        return fs::canonicalize(output)
+            .map_err(|source| CliError::runtime(format!("{}: {source}", output.display())));
+    }
+
+    let file_name = output
+        .file_name()
+        .ok_or_else(|| CliError::runtime("manifest output path must name a file"))?;
+    let parent = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent = fs::canonicalize(parent)
+        .map_err(|source| CliError::runtime(format!("{}: {source}", parent.display())))?;
+
+    Ok(parent.join(file_name))
+}
+
+fn ensure_manifest_output_outside_root(root: &Path, output: &Path) -> Result<(), CliError> {
+    if output == root || output.starts_with(root) {
+        return Err(CliError::runtime(format!(
+            "manifest output must be outside scanned root: {}",
+            output.display()
+        )));
     }
 
     Ok(())
@@ -914,6 +958,7 @@ impl<'a> JsonParser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn json_escape_round_trips_manifest_string_values() {
@@ -946,5 +991,104 @@ mod tests {
         assert_eq!(args.size, 1024);
         assert_eq!(args.iterations, 10);
         assert!(args.compare);
+    }
+
+    #[test]
+    fn manifest_create_rejects_output_inside_root() {
+        let fixture = TestFixture::new("output-inside-root");
+        let root = fixture.path.join("data");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("item.txt"), b"stable").unwrap();
+
+        let output = root.join("manifest.jsonl");
+        let error = cmd_manifest_create(&[
+            root.display().to_string(),
+            "--output".to_owned(),
+            output.display().to_string(),
+        ])
+        .unwrap_err();
+
+        assert_eq!(error.exit_code, 1);
+        assert!(error.message.contains("outside scanned root"));
+    }
+
+    #[test]
+    fn manifest_verify_detects_corrupted_file() {
+        let fixture = TestFixture::new("corrupted-file");
+        let root = fixture.path.join("data");
+        fs::create_dir(&root).unwrap();
+        let file = root.join("item.txt");
+        fs::write(&file, b"stable").unwrap();
+        let manifest = fixture.path.join("manifest.jsonl");
+
+        create_manifest_for_test(&root, &manifest);
+        cmd_manifest_verify(&[manifest.display().to_string()]).unwrap();
+
+        fs::write(&file, b"changed").unwrap();
+        let error = cmd_manifest_verify(&[manifest.display().to_string()]).unwrap_err();
+
+        assert_eq!(error.exit_code, 1);
+    }
+
+    #[test]
+    fn manifest_verify_detects_missing_file() {
+        let fixture = TestFixture::new("missing-file");
+        let root = fixture.path.join("data");
+        fs::create_dir(&root).unwrap();
+        let file = root.join("item.txt");
+        fs::write(&file, b"stable").unwrap();
+        let manifest = fixture.path.join("manifest.jsonl");
+
+        create_manifest_for_test(&root, &manifest);
+        fs::remove_file(&file).unwrap();
+        let error = cmd_manifest_verify(&[manifest.display().to_string()]).unwrap_err();
+
+        assert_eq!(error.exit_code, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_paths_must_be_utf8() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let path = PathBuf::from(OsString::from_vec(vec![0xff]));
+        let error = path_to_manifest_string(&path).unwrap_err();
+
+        assert_eq!(error.exit_code, 1);
+        assert!(error.message.contains("not valid UTF-8"));
+    }
+
+    fn create_manifest_for_test(root: &Path, manifest: &Path) {
+        cmd_manifest_create(&[
+            root.display().to_string(),
+            "--output".to_owned(),
+            manifest.display().to_string(),
+        ])
+        .unwrap();
+    }
+
+    struct TestFixture {
+        path: PathBuf,
+    }
+
+    impl TestFixture {
+        fn new(name: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path =
+                env::temp_dir().join(format!("rpichecksum-{name}-{}-{nanos}", std::process::id()));
+            fs::create_dir(&path).unwrap();
+
+            Self { path }
+        }
+    }
+
+    impl Drop for TestFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
     }
 }
