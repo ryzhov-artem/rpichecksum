@@ -2,7 +2,7 @@ use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{self, Command};
+use std::process;
 use std::time::Instant;
 
 use rpichecksum_core::{
@@ -652,14 +652,15 @@ fn yes_no(value: bool) -> &'static str {
     }
 }
 
-fn deb_arch() -> String {
-    let output = Command::new("dpkg").arg("--print-architecture").output();
-
-    match output {
-        Ok(output) if output.status.success() => {
-            String::from_utf8_lossy(&output.stdout).trim().to_owned()
-        }
-        _ => "unknown".to_owned(),
+fn deb_arch() -> &'static str {
+    // Keep this subprocess-free so newer glibc process-spawn symbols do not
+    // raise the runtime requirement of release binaries.
+    match env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "amd64",
+        "x86" => "i386",
+        "arm" => "armhf",
+        other => other,
     }
 }
 
