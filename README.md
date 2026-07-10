@@ -21,11 +21,14 @@ The core Rust API accepts safe `&[u8]` inputs and dispatches at runtime:
 
 - `Aarch64Crc` on AArch64 Linux when the C backend was compiled and the CPU
   reports the `crc` feature.
+- `Aarch64Pmull` only when explicitly requested for experimental PMULL probe
+  validation.
 - `Scalar` everywhere else.
 
 On Raspberry Pi 5, the expected backend is `Aarch64Crc`. v0.1 uses the ARM CRC
-instructions. PMULL may be detected and reported by `info`, but PMULL is not
-used in v0.1.
+instructions for checksum calculation. PMULL may be detected and reported by
+`info`; the explicit PMULL backend currently verifies the CLMUL probe and then
+delegates checksum calculation to the existing CRC/scalar path.
 
 For comparison testing, the runtime backend can be overridden:
 
@@ -33,6 +36,7 @@ For comparison testing, the runtime backend can be overridden:
 RPICHECKSUM_BACKEND=auto rpichecksum info
 RPICHECKSUM_BACKEND=scalar rpichecksum crc32c README.md
 RPICHECKSUM_BACKEND=aarch64-crc rpichecksum bench --size 1048576 --iterations 1024
+RPICHECKSUM_BACKEND=aarch64-pmull rpichecksum info
 ```
 
 Supported values:
@@ -41,6 +45,8 @@ Supported values:
 - `scalar` forces the portable scalar implementation.
 - `aarch64-crc` requests the AArch64 CRC backend and falls back to scalar if the
   CPU or binary does not support it.
+- `aarch64-pmull` requests the experimental PMULL probe backend and falls back
+  to `aarch64-crc` or `scalar` if the CPU or binary does not support it.
 
 ## CLI
 

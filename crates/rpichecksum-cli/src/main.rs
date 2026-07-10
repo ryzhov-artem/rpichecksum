@@ -6,8 +6,10 @@ use std::process;
 use std::time::Instant;
 
 use rpichecksum_core::{
-    aarch64_crc_detected, aarch64_pmull_detected, backend, crc32c_with_seed,
-    crc32c_with_seed_and_backend, detected_backend, environment_override, Crc32cBackend,
+    aarch64_crc_compiled, aarch64_crc_detected, aarch64_crc_runtime_available,
+    aarch64_pmull_compiled, aarch64_pmull_detected, aarch64_pmull_probe_passes,
+    aarch64_pmull_runtime_available, backend, crc32c_with_seed, crc32c_with_seed_and_backend,
+    detected_backend, environment_override, Crc32cBackend,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -58,10 +60,27 @@ fn cmd_info() {
     println!("arch: {}", env::consts::ARCH);
     println!("crc32c_backend: {:?}", backend());
     println!("backend_override: {}", environment_override());
+    println!("aarch64_crc_compiled: {}", yes_no(aarch64_crc_compiled()));
     println!("aarch64_crc: {}", yes_no(aarch64_crc_detected()));
+    println!(
+        "aarch64_crc_runtime: {}",
+        yes_no(aarch64_crc_runtime_available())
+    );
+    println!(
+        "aarch64_pmull_compiled: {}",
+        yes_no(aarch64_pmull_compiled())
+    );
     println!("aarch64_pmull: {}", yes_no(aarch64_pmull_detected()));
+    println!(
+        "aarch64_pmull_runtime: {}",
+        yes_no(aarch64_pmull_runtime_available())
+    );
+    println!(
+        "aarch64_pmull_probe: {}",
+        yes_no(aarch64_pmull_probe_passes())
+    );
     println!("deb_arch: {}", deb_arch());
-    println!("note: v0.1 uses CRC hardware, not PMULL");
+    println!("note: v0.1 uses PMULL only for probe validation");
 }
 
 fn cmd_crc32c(args: &[String]) -> Result<(), CliError> {
