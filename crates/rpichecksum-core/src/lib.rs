@@ -41,6 +41,11 @@ extern "C" {
     fn rpichecksum_crc32c_aarch64(seed: u32, data: *const u8, len: usize) -> u32;
 }
 
+#[cfg(rpichecksum_aarch64_pmull_c)]
+extern "C" {
+    fn rpichecksum_pmull_clmul64(a: u64, b: u64, out: *mut u64);
+}
+
 pub fn crc32c(bytes: &[u8]) -> u32 {
     crc32c_with_seed(0, bytes)
 }
@@ -115,6 +120,18 @@ pub fn aarch64_crc_compiled() -> bool {
     cfg!(rpichecksum_aarch64_crc_c)
 }
 
+pub fn aarch64_pmull_runtime_available() -> bool {
+    aarch64_pmull_compiled() && aarch64_pmull_detected()
+}
+
+pub fn aarch64_pmull_compiled() -> bool {
+    cfg!(rpichecksum_aarch64_pmull_c)
+}
+
+pub fn aarch64_pmull_probe_passes() -> bool {
+    aarch64_pmull_runtime_available() && pmull_clmul64(0b11, 0b11) == [0b101, 0]
+}
+
 #[cfg(target_arch = "aarch64")]
 pub fn aarch64_crc_detected() -> bool {
     std::arch::is_aarch64_feature_detected!("crc")
@@ -133,6 +150,20 @@ pub fn aarch64_pmull_detected() -> bool {
 #[cfg(not(target_arch = "aarch64"))]
 pub fn aarch64_pmull_detected() -> bool {
     false
+}
+
+#[cfg(rpichecksum_aarch64_pmull_c)]
+fn pmull_clmul64(a: u64, b: u64) -> [u64; 2] {
+    let mut out = [0u64; 2];
+    unsafe {
+        rpichecksum_pmull_clmul64(a, b, out.as_mut_ptr());
+    }
+    out
+}
+
+#[cfg(not(rpichecksum_aarch64_pmull_c))]
+fn pmull_clmul64(_a: u64, _b: u64) -> [u64; 2] {
+    unreachable!("AArch64 PMULL probe is not compiled")
 }
 
 fn backend_override() -> BackendOverride {
@@ -165,6 +196,18 @@ mod tests {
         }
 
         bytes
+    }
+
+    fn clmul64_reference(a: u64, b: u64) -> [u64; 2] {
+        let mut product = 0u128;
+
+        for bit in 0..64 {
+            if (b >> bit) & 1 == 1 {
+                product ^= (a as u128) << bit;
+            }
+        }
+
+        [product as u64, (product >> 64) as u64]
     }
 
     #[test]
@@ -261,5 +304,46 @@ mod tests {
             crc32c_with_backend(&data, Crc32cBackend::Aarch64Crc),
             crc32c_scalar_reference(&data)
         );
+    }
+
+    #[test]
+    fn pmull_probe_matches_scalar_clmul_reference() {
+        if cfg!(target_arch = "aarch64") && aarch64_pmull_detected() {
+            assert!(aarch64_pmull_compiled());
+        }
+
+        if !aarch64_pmull_runtime_available() {
+            return;
+        }
+
+        let fixed_cases = [
+            (0, 0),
+            (0, 0x1234_5678_9abc_def0),
+            (1, 0x1234_5678_9abc_def0),
+            (0b11, 0b11),
+            (u64::MAX, u64::MAX),
+            (0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210),
+        ];
+
+        for (a, b) in fixed_cases {
+            assert_eq!(
+                pmull_clmul64(a, b),
+                clmul64_reference(a, b),
+                "a={a:#x} b={b:#x}"
+            );
+        }
+
+        let mut a = 0x6a09_e667_f3bc_c909u64;
+        let mut b = 0xbb67_ae85_84ca_a73bu64;
+
+        for _ in 0..64 {
+            a = a.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            b = b.wrapping_mul(1_442_695_040_888_963_407).wrapping_add(1);
+            assert_eq!(
+                pmull_clmul64(a, b),
+                clmul64_reference(a, b),
+                "a={a:#x} b={b:#x}"
+            );
+        }
     }
 }
