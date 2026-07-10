@@ -289,6 +289,8 @@ fn parse_backend_override(value: &str) -> Option<BackendOverride> {
 mod tests {
     use super::*;
 
+    const CRC32C_REFLECTED_MODULUS: u64 = ((CRC32C_REFLECTED_POLY as u64) << 1) | 1;
+
     fn deterministic_bytes(len: usize) -> Vec<u8> {
         let mut value = 0x1234_5678u32;
         let mut bytes = Vec::with_capacity(len);
@@ -311,6 +313,77 @@ mod tests {
         }
 
         [product as u64, (product >> 64) as u64]
+    }
+
+    fn gf2_clmul_u32_reference(a: u32, b: u32) -> u64 {
+        let mut product = 0u64;
+
+        for bit in 0..32 {
+            if (b >> bit) & 1 == 1 {
+                product ^= (a as u64) << bit;
+            }
+        }
+
+        product
+    }
+
+    fn gf2_reduce_crc32c_reflected_reference(product: u64) -> u32 {
+        let mut value = product;
+
+        for bit in (32..64).rev() {
+            if value & (1u64 << bit) != 0 {
+                value ^= CRC32C_REFLECTED_MODULUS << (bit - 32);
+            }
+        }
+
+        debug_assert_eq!(value >> 32, 0);
+        value as u32
+    }
+
+    fn gf2_mul_mod_crc32c_reflected_reference(a: u32, b: u32) -> u32 {
+        gf2_reduce_crc32c_reflected_reference(gf2_clmul_u32_reference(a, b))
+    }
+
+    fn gf2_reduce_crc32c_reflected_long_division(product: u64) -> u32 {
+        let mut coefficients = [false; 64];
+        let mut modulus = [false; 33];
+
+        for bit in 0..64 {
+            coefficients[bit] = product & (1u64 << bit) != 0;
+        }
+
+        modulus[0] = true;
+        for bit in 0..32 {
+            modulus[bit + 1] = CRC32C_REFLECTED_POLY & (1u32 << bit) != 0;
+        }
+
+        for degree in (32..64).rev() {
+            if coefficients[degree] {
+                let shift = degree - 32;
+                for bit in 0..=32 {
+                    coefficients[shift + bit] ^= modulus[bit];
+                }
+            }
+        }
+
+        let mut remainder = 0u32;
+        for bit in 0..32 {
+            if coefficients[bit] {
+                remainder |= 1u32 << bit;
+            }
+        }
+
+        remainder
+    }
+
+    fn gf2_clmul_u32_pmull_for_test(a: u32, b: u32) -> Option<u64> {
+        if !aarch64_pmull_compiled() || !aarch64_pmull_detected() {
+            return None;
+        }
+
+        let [low, high] = pmull_clmul64(a as u64, b as u64);
+        debug_assert_eq!(high, 0);
+        Some(low)
     }
 
     fn assert_combine_matches_concat(a: &[u8], b: &[u8]) {
@@ -403,6 +476,150 @@ mod tests {
                     crc32c_advance_zero_bytes_raw(raw, len as u64),
                     expected_raw,
                     "raw={raw:#010x} len={len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gf2_clmul_u32_reference_matches_known_values() {
+        let cases = [
+            (0, 0, 0),
+            (0, 0x1234_5678, 0),
+            (1, 0x1234_5678, 0x1234_5678),
+            (0b11, 0b11, 0b101),
+            (0x8000_0000, 0x2, 0x1_0000_0000),
+        ];
+
+        for (a, b, expected) in cases {
+            assert_eq!(gf2_clmul_u32_reference(a, b), expected, "a={a:#x} b={b:#x}");
+        }
+    }
+
+    #[test]
+    fn gf2_clmul_u32_pmull_matches_scalar_reference() {
+        if cfg!(target_arch = "aarch64") && aarch64_pmull_detected() {
+            assert!(aarch64_pmull_compiled());
+        }
+
+        let fixed_cases = [
+            (0, 0),
+            (0, 0x1234_5678),
+            (1, 0x1234_5678),
+            (0b11, 0b11),
+            (u32::MAX, u32::MAX),
+            (0x0123_4567, 0x89ab_cdef),
+            (CRC32C_REFLECTED_POLY, 0x0101_0101),
+        ];
+
+        for (a, b) in fixed_cases {
+            let Some(pmull_product) = gf2_clmul_u32_pmull_for_test(a, b) else {
+                return;
+            };
+            assert_eq!(
+                pmull_product,
+                gf2_clmul_u32_reference(a, b),
+                "a={a:#x} b={b:#x}"
+            );
+        }
+
+        let mut a = 0x9e37_79b9u32;
+        let mut b = 0x7f4a_7c15u32;
+
+        for _ in 0..512 {
+            a = a.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            b = b.rotate_left(5) ^ a.wrapping_mul(22_695_477).wrapping_add(1);
+
+            let Some(pmull_product) = gf2_clmul_u32_pmull_for_test(a, b) else {
+                return;
+            };
+            assert_eq!(
+                pmull_product,
+                gf2_clmul_u32_reference(a, b),
+                "a={a:#x} b={b:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn gf2_reduce_crc32c_reflected_reference_matches_known_products() {
+        assert_eq!(gf2_reduce_crc32c_reflected_reference(0), 0);
+        assert_eq!(gf2_reduce_crc32c_reflected_reference(1), 1);
+        assert_eq!(
+            gf2_reduce_crc32c_reflected_reference(1u64 << 31),
+            1u32 << 31
+        );
+        assert_eq!(
+            gf2_reduce_crc32c_reflected_reference(1u64 << 32),
+            CRC32C_REFLECTED_MODULUS as u32
+        );
+        assert_eq!(
+            gf2_reduce_crc32c_reflected_reference(CRC32C_REFLECTED_MODULUS),
+            0
+        );
+        assert_eq!(
+            gf2_reduce_crc32c_reflected_reference(CRC32C_REFLECTED_MODULUS ^ 0xa5a5_5a5a),
+            0xa5a5_5a5a
+        );
+    }
+
+    #[test]
+    fn gf2_mul_mod_crc32c_reflected_matches_independent_long_division() {
+        let fixed_cases = [
+            (0, 0),
+            (0, 0x1234_5678),
+            (1, 0x1234_5678),
+            (0b11, 0b11),
+            (u32::MAX, u32::MAX),
+            (0x0123_4567, 0x89ab_cdef),
+            (CRC32C_REFLECTED_POLY, 0x0101_0101),
+        ];
+
+        for (a, b) in fixed_cases {
+            let product = gf2_clmul_u32_reference(a, b);
+            assert_eq!(
+                gf2_mul_mod_crc32c_reflected_reference(a, b),
+                gf2_reduce_crc32c_reflected_long_division(product),
+                "a={a:#x} b={b:#x}"
+            );
+        }
+
+        let mut a = 0x243f_6a88u32;
+        let mut b = 0x85a3_08d3u32;
+
+        for _ in 0..1024 {
+            a = a.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            b = b.rotate_right(3) ^ a.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
+
+            let product = gf2_clmul_u32_reference(a, b);
+            assert_eq!(
+                gf2_mul_mod_crc32c_reflected_reference(a, b),
+                gf2_reduce_crc32c_reflected_long_division(product),
+                "a={a:#x} b={b:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn reflected_mul_mod_factor_matches_zero_byte_advancement() {
+        let states = [
+            0,
+            1,
+            u32::MAX,
+            0x1234_abcd,
+            0x82f6_3b78,
+            0xdead_beef,
+            0x0bad_f00d,
+        ];
+        let lengths = [0, 1, 2, 3, 4, 5, 7, 8, 16, 31, 32, 63, 64, 127, 255, 1024];
+
+        for len in lengths {
+            let factor = crc32c_advance_zero_bytes_raw(1, len);
+            for state in states {
+                assert_eq!(
+                    gf2_mul_mod_crc32c_reflected_reference(state, factor),
+                    crc32c_advance_zero_bytes_raw(state, len),
+                    "state={state:#010x} len={len} factor={factor:#010x}"
                 );
             }
         }
