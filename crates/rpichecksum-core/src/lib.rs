@@ -37,6 +37,8 @@ impl BackendOverride {
 pub const BACKEND_ENV: &str = "RPICHECKSUM_BACKEND";
 
 const CRC32C_REFLECTED_POLY: u32 = 0x82f6_3b78;
+#[allow(dead_code)]
+const CRC32C_REFLECTED_MODULUS: u64 = ((CRC32C_REFLECTED_POLY as u64) << 1) | 1;
 
 extern "C" {
     fn rpichecksum_crc32c_scalar(seed: u32, data: *const u8, len: usize) -> u32;
@@ -268,6 +270,64 @@ fn gf2_matrix_square(matrix: &[u32; 32]) -> [u32; 32] {
     square
 }
 
+#[allow(dead_code)]
+fn gf2_clmul_u32_reference(a: u32, b: u32) -> u64 {
+    let mut product = 0u64;
+
+    for bit in 0..32 {
+        if (b >> bit) & 1 == 1 {
+            product ^= (a as u64) << bit;
+        }
+    }
+
+    product
+}
+
+#[allow(dead_code)]
+fn gf2_reduce_crc32c_reflected(product: u64) -> u32 {
+    let mut value = product;
+
+    for bit in (32..64).rev() {
+        if value & (1u64 << bit) != 0 {
+            value ^= CRC32C_REFLECTED_MODULUS << (bit - 32);
+        }
+    }
+
+    debug_assert_eq!(value >> 32, 0);
+    value as u32
+}
+
+#[allow(dead_code)]
+fn gf2_mul_mod_crc32c_reflected_reference(a: u32, b: u32) -> u32 {
+    gf2_reduce_crc32c_reflected(gf2_clmul_u32_reference(a, b))
+}
+
+#[allow(dead_code)]
+fn gf2_mul_mod_crc32c_reflected_pmull(a: u32, b: u32) -> Option<u32> {
+    if !aarch64_pmull_compiled() || !aarch64_pmull_detected() {
+        return None;
+    }
+
+    let [low, high] = pmull_clmul64(a as u64, b as u64);
+    debug_assert_eq!(high, 0);
+    Some(gf2_reduce_crc32c_reflected(low))
+}
+
+#[allow(dead_code)]
+fn crc32c_advance_zero_bytes_raw_pmull_candidate(raw_state: u32, len_bytes: u64) -> Option<u32> {
+    let factor = crc32c_advance_zero_bytes_raw(1, len_bytes);
+    gf2_mul_mod_crc32c_reflected_pmull(raw_state, factor)
+}
+
+#[allow(dead_code)]
+fn crc32c_combine_pmull_candidate(crc_a: u32, crc_b: u32, len_b: u64) -> Option<u32> {
+    let advanced_a = crc32c_advance_zero_bytes_raw_pmull_candidate(!crc_a, len_b)?;
+    let init_correction = crc32c_advance_zero_bytes_raw_pmull_candidate(u32::MAX, len_b)?;
+    let raw_b = !crc_b;
+
+    Some(!(advanced_a ^ raw_b ^ init_correction))
+}
+
 fn backend_override() -> BackendOverride {
     std::env::var(BACKEND_ENV)
         .ok()
@@ -288,8 +348,6 @@ fn parse_backend_override(value: &str) -> Option<BackendOverride> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const CRC32C_REFLECTED_MODULUS: u64 = ((CRC32C_REFLECTED_POLY as u64) << 1) | 1;
 
     fn deterministic_bytes(len: usize) -> Vec<u8> {
         let mut value = 0x1234_5678u32;
@@ -313,35 +371,6 @@ mod tests {
         }
 
         [product as u64, (product >> 64) as u64]
-    }
-
-    fn gf2_clmul_u32_reference(a: u32, b: u32) -> u64 {
-        let mut product = 0u64;
-
-        for bit in 0..32 {
-            if (b >> bit) & 1 == 1 {
-                product ^= (a as u64) << bit;
-            }
-        }
-
-        product
-    }
-
-    fn gf2_reduce_crc32c_reflected_reference(product: u64) -> u32 {
-        let mut value = product;
-
-        for bit in (32..64).rev() {
-            if value & (1u64 << bit) != 0 {
-                value ^= CRC32C_REFLECTED_MODULUS << (bit - 32);
-            }
-        }
-
-        debug_assert_eq!(value >> 32, 0);
-        value as u32
-    }
-
-    fn gf2_mul_mod_crc32c_reflected_reference(a: u32, b: u32) -> u32 {
-        gf2_reduce_crc32c_reflected_reference(gf2_clmul_u32_reference(a, b))
     }
 
     fn gf2_reduce_crc32c_reflected_long_division(product: u64) -> u32 {
@@ -399,6 +428,22 @@ mod tests {
         let expected = crc32c(&joined);
         assert_eq!(combined, expected, "a_len={} b_len={}", a.len(), b.len());
         assert_eq!(combined, seeded, "a_len={} b_len={}", a.len(), b.len());
+    }
+
+    fn assert_pmull_combine_candidate_matches(a: &[u8], b: &[u8]) {
+        let crc_a = crc32c(a);
+        let crc_b = crc32c(b);
+        let candidate = crc32c_combine_pmull_candidate(crc_a, crc_b, b.len() as u64)
+            .expect("PMULL candidate should be available");
+        let reference = crc32c_combine(crc_a, crc_b, b.len() as u64);
+
+        let mut joined = Vec::with_capacity(a.len() + b.len());
+        joined.extend_from_slice(a);
+        joined.extend_from_slice(b);
+
+        let expected = crc32c(&joined);
+        assert_eq!(candidate, reference, "a_len={} b_len={}", a.len(), b.len());
+        assert_eq!(candidate, expected, "a_len={} b_len={}", a.len(), b.len());
     }
 
     #[test]
@@ -459,6 +504,33 @@ mod tests {
 
             for split in split_points {
                 assert_combine_matches_concat(&data[..split], &data[split..]);
+            }
+        }
+    }
+
+    #[test]
+    fn combine_supports_nonzero_initial_seed() {
+        let seeds = [1, 0x1234_abcd, 0x8000_0000, u32::MAX];
+
+        for seed in seeds {
+            for len in [0usize, 1, 2, 3, 7, 16, 31, 64, 127, 255, 1024] {
+                let data = deterministic_bytes(len);
+                for split in [0, len / 3, len / 2, len.saturating_sub(1), len] {
+                    let a = &data[..split];
+                    let b = &data[split..];
+
+                    let mut joined = Vec::with_capacity(data.len());
+                    joined.extend_from_slice(a);
+                    joined.extend_from_slice(b);
+
+                    let combined =
+                        crc32c_combine(crc32c_with_seed(seed, a), crc32c(b), b.len() as u64);
+                    let expected = crc32c_with_seed(seed, &joined);
+                    assert_eq!(
+                        combined, expected,
+                        "seed={seed:#010x} len={len} split={split}"
+                    );
+                }
             }
         }
     }
@@ -543,22 +615,16 @@ mod tests {
 
     #[test]
     fn gf2_reduce_crc32c_reflected_reference_matches_known_products() {
-        assert_eq!(gf2_reduce_crc32c_reflected_reference(0), 0);
-        assert_eq!(gf2_reduce_crc32c_reflected_reference(1), 1);
+        assert_eq!(gf2_reduce_crc32c_reflected(0), 0);
+        assert_eq!(gf2_reduce_crc32c_reflected(1), 1);
+        assert_eq!(gf2_reduce_crc32c_reflected(1u64 << 31), 1u32 << 31);
         assert_eq!(
-            gf2_reduce_crc32c_reflected_reference(1u64 << 31),
-            1u32 << 31
-        );
-        assert_eq!(
-            gf2_reduce_crc32c_reflected_reference(1u64 << 32),
+            gf2_reduce_crc32c_reflected(1u64 << 32),
             CRC32C_REFLECTED_MODULUS as u32
         );
+        assert_eq!(gf2_reduce_crc32c_reflected(CRC32C_REFLECTED_MODULUS), 0);
         assert_eq!(
-            gf2_reduce_crc32c_reflected_reference(CRC32C_REFLECTED_MODULUS),
-            0
-        );
-        assert_eq!(
-            gf2_reduce_crc32c_reflected_reference(CRC32C_REFLECTED_MODULUS ^ 0xa5a5_5a5a),
+            gf2_reduce_crc32c_reflected(CRC32C_REFLECTED_MODULUS ^ 0xa5a5_5a5a),
             0xa5a5_5a5a
         );
     }
@@ -621,6 +687,126 @@ mod tests {
                     crc32c_advance_zero_bytes_raw(state, len),
                     "state={state:#010x} len={len} factor={factor:#010x}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn gf2_mul_mod_crc32c_reflected_pmull_matches_reference_fixed_values() {
+        if !aarch64_pmull_runtime_available() {
+            assert_eq!(gf2_mul_mod_crc32c_reflected_pmull(1, 1), None);
+            return;
+        }
+
+        let cases = [
+            (0, 0),
+            (0, 0x1234_5678),
+            (1, 0x1234_5678),
+            (0b11, 0b11),
+            (u32::MAX, u32::MAX),
+            (0x0123_4567, 0x89ab_cdef),
+            (CRC32C_REFLECTED_POLY, 0x0101_0101),
+        ];
+
+        for (a, b) in cases {
+            assert_eq!(
+                gf2_mul_mod_crc32c_reflected_pmull(a, b),
+                Some(gf2_mul_mod_crc32c_reflected_reference(a, b)),
+                "a={a:#010x} b={b:#010x}"
+            );
+        }
+    }
+
+    #[test]
+    fn gf2_mul_mod_crc32c_reflected_pmull_matches_reference_deterministic_values() {
+        if !aarch64_pmull_runtime_available() {
+            assert_eq!(gf2_mul_mod_crc32c_reflected_pmull(1, 1), None);
+            return;
+        }
+
+        let mut a = 0x517c_c1b7u32;
+        let mut b = 0x2722_0a95u32;
+
+        for _ in 0..1024 {
+            a = a.rotate_left(7).wrapping_mul(1_664_525).wrapping_add(1);
+            b = b.rotate_right(11) ^ a.wrapping_mul(22_695_477).wrapping_add(0x9e37_79b9);
+
+            assert_eq!(
+                gf2_mul_mod_crc32c_reflected_pmull(a, b),
+                Some(gf2_mul_mod_crc32c_reflected_reference(a, b)),
+                "a={a:#010x} b={b:#010x}"
+            );
+        }
+    }
+
+    #[test]
+    fn pmull_zero_byte_advancement_candidate_matches_reference() {
+        if !aarch64_pmull_runtime_available() {
+            assert_eq!(crc32c_advance_zero_bytes_raw_pmull_candidate(1, 1), None);
+            return;
+        }
+
+        let states = [0, 1, u32::MAX, 0x1234_abcd, 0xdead_beef, 0x82f6_3b78];
+        let lengths = [
+            0, 1, 2, 3, 4, 5, 7, 8, 16, 31, 32, 63, 64, 127, 255, 1024, 4096,
+        ];
+
+        for state in states {
+            for len in lengths {
+                assert_eq!(
+                    crc32c_advance_zero_bytes_raw_pmull_candidate(state, len),
+                    Some(crc32c_advance_zero_bytes_raw(state, len)),
+                    "state={state:#010x} len={len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pmull_combine_candidate_matches_reference_fixed_cases() {
+        if !aarch64_pmull_runtime_available() {
+            assert_eq!(crc32c_combine_pmull_candidate(0, 0, 0), None);
+            return;
+        }
+
+        assert_pmull_combine_candidate_matches(b"", b"");
+        assert_pmull_combine_candidate_matches(b"non-empty", b"");
+        assert_pmull_combine_candidate_matches(b"", b"123456789");
+        assert_pmull_combine_candidate_matches(b"hello ", b"rustdb");
+        assert_pmull_combine_candidate_matches(b"1234", b"56789");
+    }
+
+    #[test]
+    fn pmull_combine_candidate_matches_reference_deterministic_splits() {
+        if !aarch64_pmull_runtime_available() {
+            assert_eq!(crc32c_combine_pmull_candidate(0, 0, 0), None);
+            return;
+        }
+
+        for len in 0..=128 {
+            let data = deterministic_bytes(len);
+            for split in 0..=len {
+                assert_pmull_combine_candidate_matches(&data[..split], &data[split..]);
+            }
+        }
+
+        for len in [
+            255usize, 256, 257, 511, 512, 513, 1023, 1024, 1025, 2047, 2048, 4096,
+        ] {
+            let data = deterministic_bytes(len);
+            let split_points = [
+                0,
+                1,
+                len / 7,
+                len / 3,
+                len / 2,
+                (len * 2) / 3,
+                len.saturating_sub(1),
+                len,
+            ];
+
+            for split in split_points {
+                assert_pmull_combine_candidate_matches(&data[..split], &data[split..]);
             }
         }
     }
