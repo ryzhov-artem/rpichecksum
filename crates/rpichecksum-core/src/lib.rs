@@ -39,6 +39,7 @@ pub const BACKEND_ENV: &str = "RPICHECKSUM_BACKEND";
 const CRC32C_REFLECTED_POLY: u32 = 0x82f6_3b78;
 #[allow(dead_code)]
 const CRC32C_REFLECTED_MODULUS: u64 = ((CRC32C_REFLECTED_POLY as u64) << 1) | 1;
+const AARCH64_PMULL_CHUNKED_MIN_LEN: usize = 64 * 1024;
 
 extern "C" {
     fn rpichecksum_crc32c_scalar(seed: u32, data: *const u8, len: usize) -> u32;
@@ -74,7 +75,7 @@ pub fn crc32c_with_seed_and_backend(seed: u32, bytes: &[u8], backend: Crc32cBack
         }
         Crc32cBackend::Aarch64Crc => crc32c_scalar_reference_with_seed(seed, bytes),
         Crc32cBackend::Aarch64Pmull if aarch64_pmull_runtime_available() => {
-            crc32c_pmull_with_seed(seed, bytes)
+            crc32c_aarch64_pmull_with_seed(seed, bytes)
         }
         Crc32cBackend::Aarch64Pmull => crc32c_best_non_pmull_with_seed(seed, bytes),
     }
@@ -141,19 +142,40 @@ fn crc32c_aarch64_with_seed(_seed: u32, _bytes: &[u8]) -> u32 {
     unreachable!("AArch64 CRC backend is not compiled")
 }
 
-fn crc32c_pmull_with_seed(seed: u32, bytes: &[u8]) -> u32 {
-    // Until the PMULL CRC algorithm lands, this path proves PMULL execution and
-    // delegates checksum calculation to the existing backend.
-    let _ = aarch64_pmull_probe_passes();
-    crc32c_best_non_pmull_with_seed(seed, bytes)
-}
-
 fn crc32c_best_non_pmull_with_seed(seed: u32, bytes: &[u8]) -> u32 {
     if aarch64_crc_runtime_available() {
         crc32c_aarch64_with_seed(seed, bytes)
     } else {
         crc32c_scalar_reference_with_seed(seed, bytes)
     }
+}
+
+fn crc32c_aarch64_pmull_with_seed(seed: u32, bytes: &[u8]) -> u32 {
+    if !aarch64_pmull_runtime_available() || bytes.len() < AARCH64_PMULL_CHUNKED_MIN_LEN {
+        return crc32c_best_non_pmull_with_seed(seed, bytes);
+    }
+
+    crc32c_aarch64_pmull_chunked_with_seed(seed, bytes)
+}
+
+fn crc32c_aarch64_pmull_chunked_with_seed(seed: u32, bytes: &[u8]) -> u32 {
+    let quarter = bytes.len() / 4;
+    let chunks = [
+        &bytes[..quarter],
+        &bytes[quarter..quarter * 2],
+        &bytes[quarter * 2..quarter * 3],
+        &bytes[quarter * 3..],
+    ];
+
+    let mut checksum = crc32c_best_non_pmull_with_seed(seed, chunks[0]);
+
+    for chunk in &chunks[1..] {
+        let chunk_crc = crc32c_best_non_pmull_with_seed(0, chunk);
+        checksum = crc32c_combine_pmull_candidate(checksum, chunk_crc, chunk.len() as u64)
+            .unwrap_or_else(|| crc32c_combine(checksum, chunk_crc, chunk.len() as u64));
+    }
+
+    checksum
 }
 
 pub fn aarch64_crc_runtime_available() -> bool {
@@ -895,6 +917,57 @@ mod tests {
             crc32c_with_backend(&data, Crc32cBackend::Aarch64Pmull),
             crc32c_scalar_reference(&data)
         );
+    }
+
+    #[test]
+    fn explicit_aarch64_pmull_backend_matches_scalar_for_selected_sizes() {
+        let sizes = [
+            0usize, 1, 7, 8, 31, 64, 1024, 65_535, 65_536, 65_537, 262_144, 1_048_576,
+        ];
+
+        for size in sizes {
+            let data = deterministic_bytes(size);
+            assert_eq!(
+                crc32c_with_backend(&data, Crc32cBackend::Aarch64Pmull),
+                crc32c_scalar_reference(&data),
+                "size={size}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_aarch64_pmull_backend_matches_scalar_for_seeded_inputs() {
+        let seeds = [0, 1, 0x1234_abcd, 0xdead_beef, u32::MAX];
+        let sizes = [
+            0usize, 1, 7, 8, 31, 64, 1024, 65_535, 65_536, 65_537, 262_144, 1_048_576,
+        ];
+
+        for size in sizes {
+            let data = deterministic_bytes(size);
+            for seed in seeds {
+                assert_eq!(
+                    crc32c_with_seed_and_backend(seed, &data, Crc32cBackend::Aarch64Pmull),
+                    crc32c_scalar_reference_with_seed(seed, &data),
+                    "seed={seed:#010x} size={size}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_aarch64_pmull_backend_matches_scalar_for_unaligned_slices() {
+        let data = deterministic_bytes(AARCH64_PMULL_CHUNKED_MIN_LEN + 1);
+        let mut bytes = vec![0xa5; data.len() + 16];
+        bytes[8..8 + data.len()].copy_from_slice(&data);
+
+        for offset in 1..=7 {
+            let slice = &bytes[offset..offset + data.len()];
+            assert_eq!(
+                crc32c_with_backend(slice, Crc32cBackend::Aarch64Pmull),
+                crc32c_scalar_reference(slice),
+                "offset={offset}"
+            );
+        }
     }
 
     #[test]
