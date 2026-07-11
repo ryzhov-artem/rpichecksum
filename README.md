@@ -94,6 +94,12 @@ same machine:
 rpichecksum bench --size 1048576 --iterations 1024 --compare
 ```
 
+Compare all explicit CRC32C backends on the same machine:
+
+```sh
+rpichecksum bench --size 1048576 --iterations 1024 --compare-backends
+```
+
 ## Manifest Format
 
 Manifests are JSON Lines files. The first line is a header:

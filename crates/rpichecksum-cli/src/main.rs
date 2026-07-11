@@ -184,7 +184,24 @@ fn cmd_manifest_verify(args: &[String]) -> Result<(), CliError> {
 fn cmd_bench(args: &[String]) -> Result<(), CliError> {
     let bench = parse_bench_args(args)?;
     let buffer = deterministic_buffer(bench.size)?;
-    if bench.compare {
+    if bench.compare_backends {
+        let results = [
+            run_bench_case("scalar", Crc32cBackend::Scalar, &buffer, bench.iterations),
+            run_bench_case(
+                "aarch64-crc",
+                Crc32cBackend::Aarch64Crc,
+                &buffer,
+                bench.iterations,
+            ),
+            run_bench_case(
+                "aarch64-pmull",
+                Crc32cBackend::Aarch64Pmull,
+                &buffer,
+                bench.iterations,
+            ),
+        ];
+        print_bench_results(&results);
+    } else if bench.compare {
         let auto = run_bench_case("auto", detected_backend(), &buffer, bench.iterations);
         let scalar = run_bench_case("scalar", Crc32cBackend::Scalar, &buffer, bench.iterations);
 
@@ -210,12 +227,16 @@ fn parse_bench_args(args: &[String]) -> Result<BenchArgs, CliError> {
     let mut size = None;
     let mut iterations = None;
     let mut compare = false;
+    let mut compare_backends = false;
     let mut index = 0;
 
     while index < args.len() {
         match args[index].as_str() {
             "--compare" => {
                 compare = true;
+            }
+            "--compare-backends" => {
+                compare_backends = true;
             }
             "--size" => {
                 index += 1;
@@ -237,10 +258,17 @@ fn parse_bench_args(args: &[String]) -> Result<BenchArgs, CliError> {
         index += 1;
     }
 
+    if compare && compare_backends {
+        return Err(CliError::usage(
+            "bench accepts only one of --compare or --compare-backends",
+        ));
+    }
+
     Ok(BenchArgs {
         size: size.ok_or_else(|| CliError::usage("bench requires --size BYTES"))?,
         iterations: iterations.ok_or_else(|| CliError::usage("bench requires --iterations N"))?,
         compare,
+        compare_backends,
     })
 }
 
@@ -285,6 +313,15 @@ fn print_bench_result(result: &BenchResult) {
     println!("checksum: {:08x}", result.checksum);
     println!("elapsed_ms: {:.3}", result.elapsed_ms);
     println!("throughput_mib_s: {:.3}", result.throughput_mib_s);
+}
+
+fn print_bench_results(results: &[BenchResult]) {
+    for (index, result) in results.iter().enumerate() {
+        if index > 0 {
+            println!();
+        }
+        print_bench_result(result);
+    }
 }
 
 fn deterministic_buffer(size: usize) -> Result<Vec<u8>, CliError> {
@@ -690,7 +727,7 @@ fn print_usage() {
     println!("  rpichecksum crc32c -");
     println!("  rpichecksum manifest create PATH --output FILE");
     println!("  rpichecksum manifest verify FILE");
-    println!("  rpichecksum bench --size BYTES --iterations N [--compare]");
+    println!("  rpichecksum bench --size BYTES --iterations N [--compare|--compare-backends]");
 }
 
 #[derive(Debug)]
@@ -765,6 +802,7 @@ struct BenchArgs {
     size: usize,
     iterations: u64,
     compare: bool,
+    compare_backends: bool,
 }
 
 #[derive(Debug)]
@@ -1011,6 +1049,37 @@ mod tests {
         assert_eq!(args.size, 1024);
         assert_eq!(args.iterations, 10);
         assert!(args.compare);
+        assert!(!args.compare_backends);
+    }
+
+    #[test]
+    fn bench_parser_accepts_compare_backends() {
+        let args = parse_bench_args(&[
+            "--size".to_owned(),
+            "1024".to_owned(),
+            "--iterations".to_owned(),
+            "10".to_owned(),
+            "--compare-backends".to_owned(),
+        ])
+        .unwrap();
+        assert_eq!(args.size, 1024);
+        assert_eq!(args.iterations, 10);
+        assert!(!args.compare);
+        assert!(args.compare_backends);
+    }
+
+    #[test]
+    fn bench_parser_rejects_compare_modes_together() {
+        let error = parse_bench_args(&[
+            "--size".to_owned(),
+            "1024".to_owned(),
+            "--iterations".to_owned(),
+            "10".to_owned(),
+            "--compare".to_owned(),
+            "--compare-backends".to_owned(),
+        ])
+        .unwrap_err();
+        assert_eq!(error.exit_code, 2);
     }
 
     #[test]
