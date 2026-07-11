@@ -100,6 +100,12 @@ Compare all explicit CRC32C backends on the same machine:
 rpichecksum bench --size 1048576 --iterations 1024 --compare-backends
 ```
 
+Run the repeatable Raspberry Pi backend benchmark matrix:
+
+```sh
+scripts/bench-backends.sh
+```
+
 ## Manifest Format
 
 Manifests are JSON Lines files. The first line is a header:
