@@ -31,6 +31,8 @@ uint32_t rpichecksum_crc32c_pmull_fold8_aarch64(uint32_t seed,
                                                 const uint8_t *data, size_t len);
 uint32_t rpichecksum_crc32c_pmull_fold9_aarch64(uint32_t seed,
                                                 const uint8_t *data, size_t len);
+uint32_t rpichecksum_crc32c_pmull_fusion_v3s4_aarch64(
+    uint32_t seed, const uint8_t *data, size_t len);
 #endif
 
 #endif

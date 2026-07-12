@@ -68,6 +68,11 @@ extern "C" {
     fn rpichecksum_crc32c_pmull_fold9_aarch64(seed: u32, data: *const u8, len: usize) -> u32;
 }
 
+#[cfg(rpichecksum_aarch64_pmull_fusion_c)]
+extern "C" {
+    fn rpichecksum_crc32c_pmull_fusion_v3s4_aarch64(seed: u32, data: *const u8, len: usize) -> u32;
+}
+
 pub fn crc32c(bytes: &[u8]) -> u32 {
     crc32c_with_seed(0, bytes)
 }
@@ -282,6 +287,22 @@ fn crc32c_pmull_multi_candidate(lanes: usize, seed: u32, bytes: &[u8]) -> Option
 #[allow(dead_code)]
 #[cfg(not(rpichecksum_aarch64_pmull_multi_c))]
 fn crc32c_pmull_multi_candidate(_lanes: usize, _seed: u32, _bytes: &[u8]) -> Option<u32> {
+    None
+}
+
+#[allow(dead_code)]
+#[cfg(rpichecksum_aarch64_pmull_fusion_c)]
+fn crc32c_pmull_fusion_candidate(seed: u32, bytes: &[u8]) -> Option<u32> {
+    if !aarch64_pmull_detected() || !aarch64_crc_detected() {
+        return None;
+    }
+
+    Some(unsafe { rpichecksum_crc32c_pmull_fusion_v3s4_aarch64(seed, bytes.as_ptr(), bytes.len()) })
+}
+
+#[allow(dead_code)]
+#[cfg(not(rpichecksum_aarch64_pmull_fusion_c))]
+fn crc32c_pmull_fusion_candidate(_seed: u32, _bytes: &[u8]) -> Option<u32> {
     None
 }
 
@@ -999,6 +1020,66 @@ mod tests {
                         crc32c_pmull_multi_candidate(lanes, 0xdead_beef, slice),
                         Some(crc32c_scalar_reference_with_seed(0xdead_beef, slice)),
                         "lanes={lanes} offset={offset} len={len}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fusion_fold48_constants_match_generator() {
+        let constants = generate_folding_constants(48);
+        assert_eq!(constants.physical_low_multiplier, 0x1c29_1d04);
+        assert_eq!(constants.physical_high_multiplier, 0xddc0_152b);
+    }
+
+    #[test]
+    fn pmull_fusion_candidate_matches_scalar_for_lengths_and_seeds() {
+        if !cfg!(rpichecksum_aarch64_pmull_fusion_c)
+            || !aarch64_pmull_detected()
+            || !aarch64_crc_detected()
+        {
+            assert_eq!(crc32c_pmull_fusion_candidate(0, b"candidate"), None);
+            return;
+        }
+
+        let data = deterministic_bytes(4096);
+        let seeds = [0, 1, 0x1234_abcd, 0xdead_beef, u32::MAX];
+
+        for seed in seeds {
+            for len in 0..=4096 {
+                assert_eq!(
+                    crc32c_pmull_fusion_candidate(seed, &data[..len]),
+                    Some(crc32c_scalar_reference_with_seed(seed, &data[..len])),
+                    "seed={seed:#010x} len={len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pmull_fusion_candidate_matches_scalar_for_unaligned_slices() {
+        if !cfg!(rpichecksum_aarch64_pmull_fusion_c)
+            || !aarch64_pmull_detected()
+            || !aarch64_crc_detected()
+        {
+            return;
+        }
+
+        let data = deterministic_bytes(4096 + 64);
+        let lengths = [
+            0usize, 1, 7, 8, 15, 16, 31, 32, 33, 63, 64, 111, 112, 113, 223, 224, 225, 1023, 1024,
+            1025, 4096,
+        ];
+
+        for offset in 0..=63 {
+            for seed in [0, 0xdead_beef] {
+                for len in lengths {
+                    let slice = &data[offset..offset + len];
+                    assert_eq!(
+                        crc32c_pmull_fusion_candidate(seed, slice),
+                        Some(crc32c_scalar_reference_with_seed(seed, slice)),
+                        "offset={offset} seed={seed:#010x} len={len}"
                     );
                 }
             }
