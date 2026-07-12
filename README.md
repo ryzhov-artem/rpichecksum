@@ -111,6 +111,12 @@ Run the repeatable Raspberry Pi backend benchmark matrix:
 scripts/bench-backends.sh
 ```
 
+Run the pinned pure-folding and CRC+PMULL fusion candidate matrix:
+
+```sh
+scripts/bench-pmull-candidates.sh
+```
+
 ## Manifest Format
 
 Manifests are JSON Lines files. The first line is a header:

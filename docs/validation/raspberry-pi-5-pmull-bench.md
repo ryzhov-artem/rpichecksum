@@ -23,9 +23,9 @@ benchmark smoke showed that PMULL produced the same checksum as `Aarch64Crc`, bu
 did not yet produce a speed win. That is expected because this version still runs
 CRC chunks sequentially and pays combine overhead.
 
-The next performance goal is interleaved CRC lanes: run several independent CRC
-dependency chains over one buffer so the CPU has more work to schedule, then use
-PMULL-backed combine to merge the lanes.
+Private candidates now cover one-accumulator folding, 4/6/8/9 independent PMULL
+accumulators, and a separate three-PMULL/four-CRC fusion shape. They remain
+test-only and are not reachable through automatic backend selection.
 
 ## Benchmark Matrix
 
@@ -66,5 +66,50 @@ The important fields are:
 - `throughput_mib_s`
 
 For a valid run, all backend cases for the same size should report the same
-checksum. Performance should be treated as exploratory until the PMULL backend
-uses interleaved CRC lanes or a proven pure PMULL folding path.
+checksum. This legacy matrix remains a useful smoke test; use the candidate gate
+
+## Folding Candidate Gate
+
+Run the candidate matrix:
+
+```sh
+scripts/bench-pmull-candidates.sh
+```
+
+The script builds the release test binary, pins it to one CPU with `taskset`,
+records CPU frequency and temperature, warms and calibrates every case to a
+250–500 ms measurement target, and reports five-round minimum, median, and best
+throughput. It covers 256 B through 32 MiB.
+
+Baseline captured on Raspberry Pi 5, core 3, fixed at 2.4 GHz:
+
+- target: 300 ms per round
+- rounds: 5
+- temperature: 47.95 C before, 57.30 C after
+- all candidate checksums matched at every size
+
+Selected median results in MiB/s:
+
+| Size | AArch64 CRC | Chunked PMULL | Fold9x2 | Fusion v3s4x2 |
+|---:|---:|---:|---:|---:|
+| 4 KiB | 14,665 | 12,961 | 13,073 | 15,049 |
+| 64 KiB | 17,008 | 3,940 | 14,947 | 26,459 |
+| 1 MiB | 17,197 | 13,659 | 15,107 | 27,918 |
+| 4 MiB | 16,691 | 15,582 | 14,675 | 21,852 |
+| 16 MiB | 15,099 | 14,838 | 14,887 | 11,690 |
+| 32 MiB | 14,193 | 14,077 | 14,186 | 10,581 |
+
+## Interpretation
+
+- One PMULL dependency chain is not competitive on this CPU.
+- More independent pure-fold accumulators improve throughput; nine is the best
+  tested pure-fold candidate, but it does not show a reproducible win over
+  `Aarch64Crc`.
+- The fusion candidate wins strongly from 4 KiB through 4 MiB and peaks near
+  1 MiB, where its median is about 62% above CRC-only.
+- Fusion loses its advantage at the larger memory-working-set sizes.
+- Entering the current chunked-PMULL path at exactly 64 KiB is expensive and its
+  threshold should not be reused for a future folding backend.
+
+These results do not justify changing `auto`. Any explicit folding backend
+needs a documented size policy and another reproducible validation run before it

@@ -614,6 +614,159 @@ mod tests {
         stream.extend_from_slice(&next.to_le_bytes());
         stream
     }
+    type FoldingCandidate = fn(u32, &[u8]) -> Option<u32>;
+
+    fn fold1_candidate(seed: u32, bytes: &[u8]) -> Option<u32> {
+        crc32c_pmull_fold1_candidate(seed, bytes)
+    }
+
+    fn fold4_candidate(seed: u32, bytes: &[u8]) -> Option<u32> {
+        crc32c_pmull_multi_candidate(4, seed, bytes)
+    }
+
+    fn fold6_candidate(seed: u32, bytes: &[u8]) -> Option<u32> {
+        crc32c_pmull_multi_candidate(6, seed, bytes)
+    }
+
+    fn fold8_candidate(seed: u32, bytes: &[u8]) -> Option<u32> {
+        crc32c_pmull_multi_candidate(8, seed, bytes)
+    }
+
+    fn fold9_candidate(seed: u32, bytes: &[u8]) -> Option<u32> {
+        crc32c_pmull_multi_candidate(9, seed, bytes)
+    }
+
+    fn fusion_candidate(seed: u32, bytes: &[u8]) -> Option<u32> {
+        crc32c_pmull_fusion_candidate(seed, bytes)
+    }
+
+    const FOLDING_CANDIDATES: [(&str, FoldingCandidate); 6] = [
+        ("fold1", fold1_candidate),
+        ("fold4", fold4_candidate),
+        ("fold6", fold6_candidate),
+        ("fold8", fold8_candidate),
+        ("fold9", fold9_candidate),
+        ("fusion-v3s4", fusion_candidate),
+    ];
+
+    fn pseudo_random_bytes(mut state: u64, len: usize) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(len);
+
+        for _ in 0..len {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            bytes.push((state >> 24) as u8);
+        }
+
+        bytes
+    }
+
+    fn assert_all_folding_candidates(seed: u32, bytes: &[u8], context: &str) {
+        let expected = crc32c_scalar_reference_with_seed(seed, bytes);
+
+        assert_eq!(
+            crc32c_with_seed_and_backend(seed, bytes, Crc32cBackend::Aarch64Crc),
+            expected,
+            "aarch64-crc {context}"
+        );
+        assert_eq!(
+            crc32c_with_seed_and_backend(seed, bytes, Crc32cBackend::Aarch64Pmull),
+            expected,
+            "chunked-pmull {context}"
+        );
+
+        for (name, candidate) in FOLDING_CANDIDATES {
+            if let Some(actual) = candidate(seed, bytes) {
+                assert_eq!(actual, expected, "{name} {context}");
+            }
+        }
+    }
+    type BenchmarkCandidate = fn(&[u8]) -> u32;
+
+    fn benchmark_scalar(bytes: &[u8]) -> u32 {
+        crc32c_scalar_reference(bytes)
+    }
+
+    fn benchmark_aarch64_crc(bytes: &[u8]) -> u32 {
+        crc32c_aarch64_with_seed(0, bytes)
+    }
+
+    fn benchmark_chunked_pmull(bytes: &[u8]) -> u32 {
+        crc32c_aarch64_pmull_with_seed(0, bytes)
+    }
+
+    fn benchmark_fold1(bytes: &[u8]) -> u32 {
+        fold1_candidate(0, bytes).expect("fold1 candidate unavailable")
+    }
+
+    fn benchmark_fold4(bytes: &[u8]) -> u32 {
+        fold4_candidate(0, bytes).expect("fold4 candidate unavailable")
+    }
+
+    fn benchmark_fold6(bytes: &[u8]) -> u32 {
+        fold6_candidate(0, bytes).expect("fold6 candidate unavailable")
+    }
+
+    fn benchmark_fold8(bytes: &[u8]) -> u32 {
+        fold8_candidate(0, bytes).expect("fold8 candidate unavailable")
+    }
+
+    fn benchmark_fold9(bytes: &[u8]) -> u32 {
+        fold9_candidate(0, bytes).expect("fold9 candidate unavailable")
+    }
+
+    fn benchmark_fusion(bytes: &[u8]) -> u32 {
+        fusion_candidate(0, bytes).expect("fusion candidate unavailable")
+    }
+
+    const BENCHMARK_CANDIDATES: [(&str, BenchmarkCandidate); 9] = [
+        ("scalar", benchmark_scalar),
+        ("aarch64-crc", benchmark_aarch64_crc),
+        ("chunked-pmull", benchmark_chunked_pmull),
+        ("fold1", benchmark_fold1),
+        ("fold4x2", benchmark_fold4),
+        ("fold6x2", benchmark_fold6),
+        ("fold8x2", benchmark_fold8),
+        ("fold9x2", benchmark_fold9),
+        ("fusion-v3s4x2", benchmark_fusion),
+    ];
+
+    fn benchmark_round(
+        candidate: BenchmarkCandidate,
+        bytes: &[u8],
+        iterations: u64,
+    ) -> (std::time::Duration, u32) {
+        let started = std::time::Instant::now();
+        let mut checksum = 0u32;
+
+        for _ in 0..iterations {
+            checksum ^= std::hint::black_box(candidate(std::hint::black_box(bytes)));
+        }
+
+        (started.elapsed(), checksum)
+    }
+
+    fn calibrated_iterations(
+        candidate: BenchmarkCandidate,
+        bytes: &[u8],
+        target: std::time::Duration,
+    ) -> u64 {
+        let calibration_target = std::time::Duration::from_millis(50);
+        let mut iterations = 1u64;
+
+        loop {
+            let (elapsed, checksum) = benchmark_round(candidate, bytes, iterations);
+            std::hint::black_box(checksum);
+
+            if elapsed >= calibration_target || iterations >= (1u64 << 31) {
+                let ratio = target.as_secs_f64() / elapsed.as_secs_f64().max(1e-9);
+                return ((iterations as f64 * ratio).ceil() as u64).max(1);
+            }
+
+            iterations = iterations.saturating_mul(2);
+        }
+    }
     fn deterministic_bytes(len: usize) -> Vec<u8> {
         let mut value = 0x1234_5678u32;
         let mut bytes = Vec::with_capacity(len);
@@ -1086,6 +1239,153 @@ mod tests {
         }
     }
 
+    #[test]
+    fn folding_candidates_match_reproducible_random_buffers() {
+        let seeds = [0, 1, 0x1234_abcd, 0xdead_beef, u32::MAX];
+        let mut state = 0x6a09_e667_f3bc_c909u64;
+
+        for case in 0..128 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+
+            let len = (state as usize) % 65_537;
+            let offset = ((state >> 32) as usize) & 63;
+            let data = pseudo_random_bytes(state ^ case as u64, len + offset);
+            let slice = &data[offset..];
+            let seed = seeds[case % seeds.len()];
+
+            assert_all_folding_candidates(
+                seed,
+                slice,
+                &format!("random case={case} offset={offset} len={len}"),
+            );
+        }
+    }
+
+    #[test]
+    fn folding_candidates_support_incremental_splits() {
+        let seeds = [0, 1, 0x1234_abcd, 0xdead_beef, u32::MAX];
+
+        for len in [
+            0usize, 1, 7, 8, 15, 16, 17, 31, 32, 63, 64, 111, 112, 113, 255, 256, 1023, 1024, 4096,
+            65_536,
+        ] {
+            let data = pseudo_random_bytes(0x510e_527f_ade6_82d1 ^ len as u64, len);
+            let splits = [
+                0,
+                len.min(1),
+                len / 7,
+                len / 3,
+                len / 2,
+                (len * 2) / 3,
+                len.saturating_sub(1),
+                len,
+            ];
+
+            for seed in seeds {
+                for (name, candidate) in FOLDING_CANDIDATES {
+                    let Some(full) = candidate(seed, &data) else {
+                        continue;
+                    };
+
+                    for split in splits {
+                        let left = candidate(seed, &data[..split])
+                            .expect("candidate availability changed within one test");
+                        let incremental = candidate(left, &data[split..])
+                            .expect("candidate availability changed within one test");
+                        assert_eq!(
+                            incremental, full,
+                            "{name} seed={seed:#010x} len={len} split={split}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn all_candidates_match_known_crc32c_vector() {
+        assert_all_folding_candidates(0, b"123456789", "known vector");
+        for (name, candidate) in FOLDING_CANDIDATES {
+            if let Some(checksum) = candidate(0, b"123456789") {
+                assert_eq!(checksum, 0xe306_9283, "{name}");
+            }
+        }
+    }
+    #[test]
+    #[ignore = "hardware benchmark; run through scripts/bench-pmull-candidates.sh"]
+    fn pmull_folding_benchmark_matrix() {
+        if !aarch64_pmull_detected()
+            || !aarch64_crc_detected()
+            || !cfg!(rpichecksum_aarch64_pmull_fusion_c)
+            || !cfg!(rpichecksum_aarch64_pmull_multi_c)
+            || !cfg!(rpichecksum_aarch64_pmull_fold1_c)
+        {
+            eprintln!("PMULL/CRC folding candidates are unavailable on this host");
+            return;
+        }
+
+        let target_ms = std::env::var("RPICHECKSUM_BENCH_TARGET_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(300)
+            .clamp(250, 500);
+        let rounds = std::env::var("RPICHECKSUM_BENCH_ROUNDS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(5)
+            .max(3);
+        let target = std::time::Duration::from_millis(target_ms);
+        let sizes = [
+            256usize,
+            1024,
+            4096,
+            16 * 1024,
+            64 * 1024,
+            256 * 1024,
+            1024 * 1024,
+            4 * 1024 * 1024,
+            16 * 1024 * 1024,
+            32 * 1024 * 1024,
+        ];
+
+        println!("benchmark target_ms={target_ms} rounds={rounds}");
+
+        for size in sizes {
+            let data = pseudo_random_bytes(0x1f83_d9ab_fb41_bd6b ^ size as u64, size);
+            let expected = crc32c_scalar_reference(&data);
+            println!("size={size}");
+
+            for (name, candidate) in BENCHMARK_CANDIDATES {
+                assert_eq!(candidate(&data), expected, "{name} size={size}");
+
+                // Calibration also serves as a warm-up and is excluded from results.
+                let iterations = calibrated_iterations(candidate, &data, target);
+                let mut throughputs = Vec::with_capacity(rounds);
+                let mut checksum_guard = 0u32;
+
+                for _ in 0..rounds {
+                    let (elapsed, checksum) = benchmark_round(candidate, &data, iterations);
+                    checksum_guard ^= checksum;
+                    let mebibytes = size as f64 * iterations as f64 / (1024.0 * 1024.0);
+                    throughputs.push(mebibytes / elapsed.as_secs_f64());
+                }
+
+                std::hint::black_box(checksum_guard);
+                throughputs.sort_by(|left, right| left.total_cmp(right));
+                let minimum = throughputs[0];
+                let median = throughputs[throughputs.len() / 2];
+                let best = throughputs[throughputs.len() - 1];
+
+                println!(
+                    "result size={size} case={name} iterations={iterations} \
+                     checksum={expected:08x} median_mib_s={median:.3} \
+                     min_mib_s={minimum:.3} best_mib_s={best:.3}"
+                );
+            }
+        }
+    }
     #[test]
     fn known_crc32c_vector() {
         assert_eq!(crc32c(b"123456789"), 0xe306_9283);
