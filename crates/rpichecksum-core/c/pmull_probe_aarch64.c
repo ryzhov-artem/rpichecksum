@@ -1,6 +1,6 @@
 #include "rpichecksum_crc32c.h"
 
-#if defined(__aarch64__) && defined(__ARM_FEATURE_CRYPTO)
+#if defined(__aarch64__) && defined(__ARM_FEATURE_AES)
 #include <arm_neon.h>
 #include <string.h>
 
@@ -9,5 +9,5 @@ void rpichecksum_pmull_clmul64(uint64_t a, uint64_t b, uint64_t out[2]) {
     memcpy(out, &product, sizeof(product));
 }
 #else
-#error "AArch64 PMULL intrinsics require __aarch64__ and __ARM_FEATURE_CRYPTO"
+#error "AArch64 PMULL intrinsics require __aarch64__ and __ARM_FEATURE_AES"
 #endif
