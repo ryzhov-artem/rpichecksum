@@ -23,13 +23,19 @@ The core Rust API accepts safe `&[u8]` inputs and dispatches at runtime:
   reports the `crc` feature.
 - `Aarch64Pmull` only when explicitly requested for the experimental
   CRC+PMULL chunked backend.
+- `Aarch64PmullFold` only when explicitly requested for the nine-accumulator
+  pure PMULL folding candidate.
+- `Aarch64PmullFusion` only when explicitly requested for the CRC+PMULL fusion
+  candidate; it uses fusion from 16 KiB through 4 MiB and CRC-only outside
+  that measured interval.
 - `Scalar` everywhere else.
 
 On Raspberry Pi 5, the expected backend is `Aarch64Crc`. v0.1 uses the ARM CRC
 instructions for checksum calculation. PMULL may be detected and reported by
 `info`; for large inputs, the explicit PMULL backend computes four chunk CRCs
 with the existing CRC/scalar path and combines them with PMULL polynomial
-multiplication. It remains a correctness and benchmarking experiment.
+multiplication. Pure folding and fusion are separate explicit experiments.
+Automatic selection remains conservative and never chooses a PMULL backend.
 
 For comparison testing, the runtime backend can be overridden:
 
@@ -38,6 +44,8 @@ RPICHECKSUM_BACKEND=auto rpichecksum info
 RPICHECKSUM_BACKEND=scalar rpichecksum crc32c README.md
 RPICHECKSUM_BACKEND=aarch64-crc rpichecksum bench --size 1048576 --iterations 1024
 RPICHECKSUM_BACKEND=aarch64-pmull rpichecksum info
+RPICHECKSUM_BACKEND=aarch64-pmull-fold rpichecksum info
+RPICHECKSUM_BACKEND=aarch64-pmull-fusion rpichecksum info
 ```
 
 Supported values:
@@ -49,6 +57,16 @@ Supported values:
 - `aarch64-pmull` requests the experimental CRC+PMULL chunked backend and
   falls back to `aarch64-crc` or `scalar` if the CPU or binary does not
   support it.
+- `aarch64-pmull-fold` requests the nine-accumulator pure PMULL folding
+  candidate. It requires both PMULL and CRC because CRC instructions perform
+  final reduction and tail handling.
+- `aarch64-pmull-fusion` requests the measured fusion policy. It uses the
+  fusion candidate for inclusive input sizes from 16 KiB through 4 MiB, and
+  deliberately falls back to AArch64 CRC outside that interval.
+
+Both new explicit modes fall back to `aarch64-crc` or `scalar` when their
+compiled candidate or required CPU features are unavailable. Neither is used
+by `auto`.
 
 The PMULL design and implementation status is documented in
 [`docs/design/pmull-crc32c.md`](docs/design/pmull-crc32c.md).

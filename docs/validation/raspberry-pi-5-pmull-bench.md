@@ -23,9 +23,10 @@ benchmark smoke showed that PMULL produced the same checksum as `Aarch64Crc`, bu
 did not yet produce a speed win. That is expected because this version still runs
 CRC chunks sequentially and pays combine overhead.
 
-Private candidates now cover one-accumulator folding, 4/6/8/9 independent PMULL
-accumulators, and a separate three-PMULL/four-CRC fusion shape. They remain
-test-only and are not reachable through automatic backend selection.
+Candidate coverage includes one-accumulator folding, 4/6/8/9 independent PMULL
+accumulators, and a separate three-PMULL/four-CRC fusion shape. Fold9 and fusion
+are now available only through explicit overrides; automatic selection remains
+`Aarch64Crc`.
 
 ## Benchmark Matrix
 
@@ -66,7 +67,8 @@ The important fields are:
 - `throughput_mib_s`
 
 For a valid run, all backend cases for the same size should report the same
-checksum. This legacy matrix remains a useful smoke test; use the candidate gate
+checksum. This matrix is a useful routing smoke test; use the candidate gate
+below for calibrated hardware-performance decisions.
 
 ## Folding Candidate Gate
 
@@ -111,5 +113,21 @@ Selected median results in MiB/s:
 - Entering the current chunked-PMULL path at exactly 64 KiB is expensive and its
   threshold should not be reused for a future folding backend.
 
-These results do not justify changing `auto`. Any explicit folding backend
-needs a documented size policy and another reproducible validation run before it
+## Explicit Backend Policy
+
+The validation gate supports these F6 decisions:
+
+- `aarch64-pmull-fold` exposes Fold9 for direct experiments, but pure folding
+  does not show a reproducible win over CRC-only.
+- `aarch64-pmull-fusion` uses fusion for the inclusive 16 KiB-4 MiB interval.
+  The 16 KiB lower bound avoids choosing a special path for very small buffers;
+  the 4 MiB upper bound is the final measured point with a strong advantage.
+- Outside the fusion interval, the explicit fusion mode uses AArch64 CRC.
+- Both modes require separate PMULL and CRC runtime capabilities.
+- `auto` remains `Aarch64Crc`.
+
+Short post-routing smoke measurements reproduced the expected trend: matching
+checksums for every explicit backend, fusion near 26.4 GiB/s at 64 KiB and
+27.4 GiB/s at 1 MiB, and CRC fallback outside the policy interval. These short
+runs validate routing only; the calibrated table above remains the performance
+evidence.
