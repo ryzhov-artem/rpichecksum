@@ -371,6 +371,68 @@ fn parse_backend_override(value: &str) -> Option<BackendOverride> {
 mod tests {
     use super::*;
 
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct Fold128 {
+        /// The first eight bytes in stream order. In the reflected CRC
+        /// representation these bits make the higher-degree contribution.
+        physical_low: u64,
+        /// The second eight bytes in stream order.
+        physical_high: u64,
+    }
+
+    impl Fold128 {
+        fn from_le_bytes(block: &[u8; 16]) -> Self {
+            let mut low = [0u8; 8];
+            let mut high = [0u8; 8];
+            low.copy_from_slice(&block[..8]);
+            high.copy_from_slice(&block[8..]);
+
+            Self {
+                physical_low: u64::from_le_bytes(low),
+                physical_high: u64::from_le_bytes(high),
+            }
+        }
+
+        fn to_le_bytes(self) -> [u8; 16] {
+            let mut block = [0u8; 16];
+            block[..8].copy_from_slice(&self.physical_low.to_le_bytes());
+            block[8..].copy_from_slice(&self.physical_high.to_le_bytes());
+            block
+        }
+
+        fn with_raw_state(mut self, raw_state: u32) -> Self {
+            self.physical_low ^= u64::from(raw_state);
+            self
+        }
+
+        fn basis(stream_bit: usize) -> Self {
+            assert!(stream_bit < 128);
+
+            if stream_bit < 64 {
+                Self {
+                    physical_low: 1u64 << stream_bit,
+                    physical_high: 0,
+                }
+            } else {
+                Self {
+                    physical_low: 0,
+                    physical_high: 1u64 << (stream_bit - 64),
+                }
+            }
+        }
+    }
+
+    fn raw_crc_after(raw_state: u32, bytes: &[u8]) -> u32 {
+        !crc32c_scalar_reference_with_seed(!raw_state, bytes)
+    }
+
+    fn advance_zero_bits_raw(mut raw_state: u32, bit_count: usize) -> u32 {
+        for _ in 0..bit_count {
+            raw_state = crc32c_advance_one_zero_bit_raw(raw_state);
+        }
+
+        raw_state
+    }
     fn deterministic_bytes(len: usize) -> Vec<u8> {
         let mut value = 0x1234_5678u32;
         let mut bytes = Vec::with_capacity(len);
@@ -466,6 +528,65 @@ mod tests {
         let expected = crc32c(&joined);
         assert_eq!(candidate, reference, "a_len={} b_len={}", a.len(), b.len());
         assert_eq!(candidate, expected, "a_len={} b_len={}", a.len(), b.len());
+    }
+
+    #[test]
+    fn fold128_maps_little_endian_blocks_to_physical_lanes() {
+        let mut block = [0u8; 16];
+        for (index, byte) in block.iter_mut().enumerate() {
+            *byte = index as u8;
+        }
+
+        let fold = Fold128::from_le_bytes(&block);
+        assert_eq!(fold.physical_low, 0x0706_0504_0302_0100);
+        assert_eq!(fold.physical_high, 0x0f0e_0d0c_0b0a_0908);
+        assert_eq!(fold.to_le_bytes(), block);
+
+        // In the reflected representation the earlier stream bits are the
+        // higher-degree polynomial contribution. They occupy physical_low.
+        assert_eq!(Fold128::basis(0).physical_low, 1);
+        assert_eq!(Fold128::basis(64).physical_high, 1);
+    }
+
+    #[test]
+    fn fold128_raw_seed_injection_matches_scalar_crc() {
+        let deterministic = deterministic_bytes(16);
+        let mut deterministic_block = [0u8; 16];
+        deterministic_block.copy_from_slice(&deterministic);
+        let blocks = [[0u8; 16], [u8::MAX; 16], deterministic_block];
+        let seeds = [0, 1, 0x1234_abcd, 0xdead_beef, u32::MAX];
+
+        for seed in seeds {
+            let raw_state = !seed;
+            for block in blocks {
+                let expected = raw_crc_after(raw_state, &block);
+                let injected = Fold128::from_le_bytes(&block)
+                    .with_raw_state(raw_state)
+                    .to_le_bytes();
+                let actual = raw_crc_after(0, &injected);
+                assert_eq!(actual, expected, "seed={seed:#010x} block={block:02x?}");
+            }
+        }
+    }
+
+    #[test]
+    fn fold128_basis_bits_match_reflected_crc_stream_order() {
+        for stream_bit in 0..128 {
+            let fold = Fold128::basis(stream_bit);
+            let block = fold.to_le_bytes();
+
+            if stream_bit < 64 {
+                assert_eq!(fold.physical_low, 1u64 << stream_bit);
+                assert_eq!(fold.physical_high, 0);
+            } else {
+                assert_eq!(fold.physical_low, 0);
+                assert_eq!(fold.physical_high, 1u64 << (stream_bit - 64));
+            }
+
+            let actual = raw_crc_after(0, &block);
+            let expected = advance_zero_bits_raw(1, 128 - stream_bit);
+            assert_eq!(actual, expected, "stream_bit={stream_bit}");
+        }
     }
 
     #[test]
