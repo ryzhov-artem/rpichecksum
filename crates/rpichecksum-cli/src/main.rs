@@ -8,7 +8,8 @@ use std::time::Instant;
 use rpichecksum_core::{
     aarch64_crc_compiled, aarch64_crc_detected, aarch64_crc_runtime_available,
     aarch64_pmull_compiled, aarch64_pmull_detected, aarch64_pmull_fold_compiled,
-    aarch64_pmull_fold_runtime_available, aarch64_pmull_probe_passes,
+    aarch64_pmull_fold_runtime_available, aarch64_pmull_fusion_compiled,
+    aarch64_pmull_fusion_runtime_available, aarch64_pmull_probe_passes,
     aarch64_pmull_runtime_available, backend, crc32c_with_seed, crc32c_with_seed_and_backend,
     detected_backend, environment_override, Crc32cBackend,
 };
@@ -83,6 +84,14 @@ fn cmd_info() {
     println!(
         "aarch64_pmull_fold_runtime: {}",
         yes_no(aarch64_pmull_fold_runtime_available())
+    );
+    println!(
+        "aarch64_pmull_fusion_compiled: {}",
+        yes_no(aarch64_pmull_fusion_compiled())
+    );
+    println!(
+        "aarch64_pmull_fusion_runtime: {}",
+        yes_no(aarch64_pmull_fusion_runtime_available())
     );
     println!(
         "aarch64_pmull_probe: {}",
@@ -211,6 +220,12 @@ fn cmd_bench(args: &[String]) -> Result<(), CliError> {
             run_bench_case(
                 "aarch64-pmull-fold",
                 Crc32cBackend::Aarch64PmullFold,
+                &buffer,
+                bench.iterations,
+            ),
+            run_bench_case(
+                "aarch64-pmull-fusion",
+                Crc32cBackend::Aarch64PmullFusion,
                 &buffer,
                 bench.iterations,
             ),

@@ -4,6 +4,7 @@ pub enum Crc32cBackend {
     Aarch64Crc,
     Aarch64Pmull,
     Aarch64PmullFold,
+    Aarch64PmullFusion,
 }
 
 impl Crc32cBackend {
@@ -13,6 +14,7 @@ impl Crc32cBackend {
             Self::Aarch64Crc => "aarch64-crc",
             Self::Aarch64Pmull => "aarch64-pmull",
             Self::Aarch64PmullFold => "aarch64-pmull-fold",
+            Self::Aarch64PmullFusion => "aarch64-pmull-fusion",
         }
     }
 }
@@ -24,6 +26,7 @@ enum BackendOverride {
     Aarch64Crc,
     Aarch64Pmull,
     Aarch64PmullFold,
+    Aarch64PmullFusion,
 }
 
 impl BackendOverride {
@@ -34,6 +37,7 @@ impl BackendOverride {
             Self::Aarch64Crc => "aarch64-crc",
             Self::Aarch64Pmull => "aarch64-pmull",
             Self::Aarch64PmullFold => "aarch64-pmull-fold",
+            Self::Aarch64PmullFusion => "aarch64-pmull-fusion",
         }
     }
 }
@@ -44,6 +48,8 @@ const CRC32C_REFLECTED_POLY: u32 = 0x82f6_3b78;
 #[allow(dead_code)]
 const CRC32C_REFLECTED_MODULUS: u64 = ((CRC32C_REFLECTED_POLY as u64) << 1) | 1;
 const AARCH64_PMULL_CHUNKED_MIN_LEN: usize = 64 * 1024;
+const AARCH64_PMULL_FUSION_MIN_LEN: usize = 16 * 1024;
+const AARCH64_PMULL_FUSION_MAX_LEN: usize = 4 * 1024 * 1024;
 
 extern "C" {
     fn rpichecksum_crc32c_scalar(seed: u32, data: *const u8, len: usize) -> u32;
@@ -104,6 +110,10 @@ pub fn crc32c_with_seed_and_backend(seed: u32, bytes: &[u8], backend: Crc32cBack
             crc32c_aarch64_pmull_fold_with_seed(seed, bytes)
         }
         Crc32cBackend::Aarch64PmullFold => crc32c_best_non_pmull_with_seed(seed, bytes),
+        Crc32cBackend::Aarch64PmullFusion if aarch64_pmull_fusion_runtime_available() => {
+            crc32c_aarch64_pmull_fusion_with_seed(seed, bytes)
+        }
+        Crc32cBackend::Aarch64PmullFusion => crc32c_best_non_pmull_with_seed(seed, bytes),
     }
 }
 
@@ -146,6 +156,15 @@ pub fn backend() -> Crc32cBackend {
         BackendOverride::Aarch64PmullFold => {
             if aarch64_pmull_fold_runtime_available() {
                 Crc32cBackend::Aarch64PmullFold
+            } else if aarch64_crc_runtime_available() {
+                Crc32cBackend::Aarch64Crc
+            } else {
+                Crc32cBackend::Scalar
+            }
+        }
+        BackendOverride::Aarch64PmullFusion => {
+            if aarch64_pmull_fusion_runtime_available() {
+                Crc32cBackend::Aarch64PmullFusion
             } else if aarch64_crc_runtime_available() {
                 Crc32cBackend::Aarch64Crc
             } else {
@@ -218,6 +237,15 @@ fn crc32c_aarch64_pmull_fold_with_seed(seed: u32, bytes: &[u8]) -> u32 {
         .unwrap_or_else(|| crc32c_best_non_pmull_with_seed(seed, bytes))
 }
 
+fn crc32c_aarch64_pmull_fusion_with_seed(seed: u32, bytes: &[u8]) -> u32 {
+    if (AARCH64_PMULL_FUSION_MIN_LEN..=AARCH64_PMULL_FUSION_MAX_LEN).contains(&bytes.len()) {
+        crc32c_pmull_fusion_candidate(seed, bytes)
+            .unwrap_or_else(|| crc32c_best_non_pmull_with_seed(seed, bytes))
+    } else {
+        crc32c_best_non_pmull_with_seed(seed, bytes)
+    }
+}
+
 pub fn aarch64_crc_runtime_available() -> bool {
     aarch64_crc_compiled() && aarch64_crc_detected()
 }
@@ -240,6 +268,14 @@ pub fn aarch64_pmull_fold_runtime_available() -> bool {
 
 pub fn aarch64_pmull_fold_compiled() -> bool {
     cfg!(rpichecksum_aarch64_pmull_multi_c)
+}
+
+pub fn aarch64_pmull_fusion_runtime_available() -> bool {
+    aarch64_pmull_fusion_compiled() && aarch64_pmull_detected() && aarch64_crc_runtime_available()
+}
+
+pub fn aarch64_pmull_fusion_compiled() -> bool {
+    cfg!(rpichecksum_aarch64_pmull_fusion_c)
 }
 
 pub fn aarch64_pmull_probe_passes() -> bool {
@@ -468,6 +504,7 @@ fn parse_backend_override(value: &str) -> Option<BackendOverride> {
         "aarch64-crc" => Some(BackendOverride::Aarch64Crc),
         "aarch64-pmull" => Some(BackendOverride::Aarch64Pmull),
         "aarch64-pmull-fold" => Some(BackendOverride::Aarch64PmullFold),
+        "aarch64-pmull-fusion" => Some(BackendOverride::Aarch64PmullFusion),
         _ => None,
     }
 }
@@ -1852,6 +1889,10 @@ mod tests {
             parse_backend_override("aarch64-pmull-fold"),
             Some(BackendOverride::Aarch64PmullFold)
         );
+        assert_eq!(
+            parse_backend_override("aarch64-pmull-fusion"),
+            Some(BackendOverride::Aarch64PmullFusion)
+        );
         assert_eq!(parse_backend_override("hardware"), None);
     }
 
@@ -1872,6 +1913,10 @@ mod tests {
         );
         assert_eq!(
             crc32c_with_backend(&data, Crc32cBackend::Aarch64PmullFold),
+            crc32c_scalar_reference(&data)
+        );
+        assert_eq!(
+            crc32c_with_backend(&data, Crc32cBackend::Aarch64PmullFusion),
             crc32c_scalar_reference(&data)
         );
     }
@@ -1903,6 +1948,42 @@ mod tests {
         }
 
         assert_ne!(detected_backend(), Crc32cBackend::Aarch64PmullFold);
+    }
+
+    #[test]
+    fn explicit_pmull_fusion_backend_matches_scalar_at_policy_boundaries() {
+        let seeds = [0, 1, 0x1234_abcd, 0xdead_beef, u32::MAX];
+        let sizes = [
+            AARCH64_PMULL_FUSION_MIN_LEN - 1,
+            AARCH64_PMULL_FUSION_MIN_LEN,
+            AARCH64_PMULL_FUSION_MIN_LEN + 1,
+            AARCH64_PMULL_FUSION_MAX_LEN - 1,
+            AARCH64_PMULL_FUSION_MAX_LEN,
+            AARCH64_PMULL_FUSION_MAX_LEN + 1,
+        ];
+
+        for size in sizes {
+            let data = deterministic_bytes(size);
+            for seed in seeds {
+                assert_eq!(
+                    crc32c_with_seed_and_backend(seed, &data, Crc32cBackend::Aarch64PmullFusion,),
+                    crc32c_scalar_reference_with_seed(seed, &data),
+                    "seed={seed:#010x} size={size}"
+                );
+            }
+        }
+
+        let padded = deterministic_bytes(AARCH64_PMULL_FUSION_MIN_LEN + 64);
+        for offset in 0..=63 {
+            let slice = &padded[offset..offset + AARCH64_PMULL_FUSION_MIN_LEN];
+            assert_eq!(
+                crc32c_with_backend(slice, Crc32cBackend::Aarch64PmullFusion),
+                crc32c_scalar_reference(slice),
+                "offset={offset}"
+            );
+        }
+
+        assert_ne!(detected_backend(), Crc32cBackend::Aarch64PmullFusion);
     }
 
     #[test]
