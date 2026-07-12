@@ -60,6 +60,14 @@ extern "C" {
     fn rpichecksum_crc32c_pmull_fold1_aarch64(seed: u32, data: *const u8, len: usize) -> u32;
 }
 
+#[cfg(rpichecksum_aarch64_pmull_multi_c)]
+extern "C" {
+    fn rpichecksum_crc32c_pmull_fold4_aarch64(seed: u32, data: *const u8, len: usize) -> u32;
+    fn rpichecksum_crc32c_pmull_fold6_aarch64(seed: u32, data: *const u8, len: usize) -> u32;
+    fn rpichecksum_crc32c_pmull_fold8_aarch64(seed: u32, data: *const u8, len: usize) -> u32;
+    fn rpichecksum_crc32c_pmull_fold9_aarch64(seed: u32, data: *const u8, len: usize) -> u32;
+}
+
 pub fn crc32c(bytes: &[u8]) -> u32 {
     crc32c_with_seed(0, bytes)
 }
@@ -250,6 +258,30 @@ fn crc32c_pmull_fold1_candidate(seed: u32, bytes: &[u8]) -> Option<u32> {
 #[allow(dead_code)]
 #[cfg(not(rpichecksum_aarch64_pmull_fold1_c))]
 fn crc32c_pmull_fold1_candidate(_seed: u32, _bytes: &[u8]) -> Option<u32> {
+    None
+}
+
+#[allow(dead_code)]
+#[cfg(rpichecksum_aarch64_pmull_multi_c)]
+fn crc32c_pmull_multi_candidate(lanes: usize, seed: u32, bytes: &[u8]) -> Option<u32> {
+    if !aarch64_pmull_detected() || !aarch64_crc_detected() {
+        return None;
+    }
+
+    let function = match lanes {
+        4 => rpichecksum_crc32c_pmull_fold4_aarch64,
+        6 => rpichecksum_crc32c_pmull_fold6_aarch64,
+        8 => rpichecksum_crc32c_pmull_fold8_aarch64,
+        9 => rpichecksum_crc32c_pmull_fold9_aarch64,
+        _ => return None,
+    };
+
+    Some(unsafe { function(seed, bytes.as_ptr(), bytes.len()) })
+}
+
+#[allow(dead_code)]
+#[cfg(not(rpichecksum_aarch64_pmull_multi_c))]
+fn crc32c_pmull_multi_candidate(_lanes: usize, _seed: u32, _bytes: &[u8]) -> Option<u32> {
     None
 }
 
@@ -880,6 +912,93 @@ mod tests {
                         crc32c_pmull_fold1_candidate(seed, slice),
                         Some(crc32c_scalar_reference_with_seed(seed, slice)),
                         "offset={offset} seed={seed:#010x} len={len}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pmull_multi_candidates_match_scalar_for_lengths_and_seeds() {
+        if !cfg!(rpichecksum_aarch64_pmull_multi_c)
+            || !aarch64_pmull_detected()
+            || !aarch64_crc_detected()
+        {
+            assert_eq!(crc32c_pmull_multi_candidate(4, 0, b"candidate"), None);
+            return;
+        }
+
+        let data = deterministic_bytes(4096);
+        let seeds = [0, 1, 0x1234_abcd, 0xdead_beef, u32::MAX];
+
+        for lanes in [4usize, 6, 8, 9] {
+            for len in 0..=4096 {
+                assert_eq!(
+                    crc32c_pmull_multi_candidate(lanes, 0, &data[..len]),
+                    Some(crc32c_scalar_reference(&data[..len])),
+                    "lanes={lanes} seed=0 len={len}"
+                );
+            }
+
+            for seed in seeds {
+                for len in [
+                    0usize,
+                    1,
+                    7,
+                    8,
+                    15,
+                    16,
+                    lanes * 16 - 1,
+                    lanes * 16,
+                    lanes * 16 + 1,
+                    lanes * 32 - 1,
+                    lanes * 32,
+                    lanes * 32 + 1,
+                    1024,
+                    4096,
+                ] {
+                    assert_eq!(
+                        crc32c_pmull_multi_candidate(lanes, seed, &data[..len]),
+                        Some(crc32c_scalar_reference_with_seed(seed, &data[..len])),
+                        "lanes={lanes} seed={seed:#010x} len={len}"
+                    );
+                }
+            }
+        }
+
+        assert_eq!(crc32c_pmull_multi_candidate(5, 0, &data), None);
+    }
+
+    #[test]
+    fn pmull_multi_candidates_match_scalar_for_unaligned_slices() {
+        if !cfg!(rpichecksum_aarch64_pmull_multi_c)
+            || !aarch64_pmull_detected()
+            || !aarch64_crc_detected()
+        {
+            return;
+        }
+
+        let data = deterministic_bytes(4096 + 64);
+
+        for lanes in [4usize, 6, 8, 9] {
+            let lengths = [
+                lanes * 16 - 1,
+                lanes * 16,
+                lanes * 16 + 1,
+                lanes * 32 - 1,
+                lanes * 32,
+                lanes * 32 + 1,
+                1024,
+                4096,
+            ];
+
+            for offset in 0..=63 {
+                for len in lengths {
+                    let slice = &data[offset..offset + len];
+                    assert_eq!(
+                        crc32c_pmull_multi_candidate(lanes, 0xdead_beef, slice),
+                        Some(crc32c_scalar_reference_with_seed(0xdead_beef, slice)),
+                        "lanes={lanes} offset={offset} len={len}"
                     );
                 }
             }
