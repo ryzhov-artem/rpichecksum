@@ -433,6 +433,113 @@ mod tests {
 
         raw_state
     }
+
+    const CRC32C_NORMAL_MODULUS: u64 = 0x1_1edc_6f41;
+    const FOLD_ACCUMULATOR_COUNTS: [usize; 6] = [1, 2, 4, 6, 8, 9];
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct FoldingConstants {
+        distance_bytes: usize,
+        physical_low_multiplier: u64,
+        physical_high_multiplier: u64,
+    }
+
+    fn gf2_clmul_u32_normal(a: u32, b: u32) -> u64 {
+        let mut product = 0u64;
+
+        for bit in 0..32 {
+            if b & (1u32 << bit) != 0 {
+                product ^= u64::from(a) << bit;
+            }
+        }
+
+        product
+    }
+
+    fn gf2_reduce_normal(mut polynomial: u128) -> u32 {
+        while polynomial >> 32 != 0 {
+            let degree = 127usize - polynomial.leading_zeros() as usize;
+            polynomial ^= u128::from(CRC32C_NORMAL_MODULUS) << (degree - 32);
+        }
+
+        polynomial as u32
+    }
+
+    fn gf2_mul_mod_normal(a: u32, b: u32) -> u32 {
+        gf2_reduce_normal(u128::from(gf2_clmul_u32_normal(a, b)))
+    }
+
+    fn x_pow_mod_normal(mut exponent: usize) -> u32 {
+        let mut result = 1u32;
+        let mut base = 2u32;
+
+        while exponent != 0 {
+            if exponent & 1 != 0 {
+                result = gf2_mul_mod_normal(result, base);
+            }
+
+            exponent >>= 1;
+            base = gf2_mul_mod_normal(base, base);
+        }
+
+        result
+    }
+
+    fn x_pow_mod_normal_slow(exponent: usize) -> u32 {
+        let mut value = 1u64;
+
+        for _ in 0..exponent {
+            value <<= 1;
+            if value & (1u64 << 32) != 0 {
+                value ^= CRC32C_NORMAL_MODULUS;
+            }
+        }
+
+        value as u32
+    }
+
+    fn generate_folding_constants(distance_bytes: usize) -> FoldingConstants {
+        let distance_bits = distance_bytes
+            .checked_mul(8)
+            .expect("folding distance must fit usize");
+        let high_exponent = distance_bits
+            .checked_sub(33)
+            .expect("folding distance must be at least five bytes");
+
+        FoldingConstants {
+            distance_bytes,
+            physical_low_multiplier: u64::from(x_pow_mod_normal(distance_bits + 31).reverse_bits()),
+            physical_high_multiplier: u64::from(x_pow_mod_normal(high_exponent).reverse_bits()),
+        }
+    }
+
+    fn fold128_reference(
+        accumulator: Fold128,
+        addend: Fold128,
+        constants: FoldingConstants,
+    ) -> Fold128 {
+        let [low_low, low_high] =
+            clmul64_reference(accumulator.physical_low, constants.physical_low_multiplier);
+        let [high_low, high_high] = clmul64_reference(
+            accumulator.physical_high,
+            constants.physical_high_multiplier,
+        );
+
+        Fold128 {
+            physical_low: low_low ^ high_low ^ addend.physical_low,
+            physical_high: low_high ^ high_high ^ addend.physical_high,
+        }
+    }
+
+    fn scalar_stream_for_fold(first: Fold128, next: Fold128, distance_bytes: usize) -> Vec<u8> {
+        assert!(distance_bytes >= 16);
+
+        let mut stream = Vec::with_capacity(distance_bytes + 16);
+        stream.extend_from_slice(&first.to_le_bytes());
+        stream.resize(distance_bytes, 0);
+        stream.extend_from_slice(&next.to_le_bytes());
+        stream
+    }
     fn deterministic_bytes(len: usize) -> Vec<u8> {
         let mut value = 0x1234_5678u32;
         let mut bytes = Vec::with_capacity(len);
@@ -589,6 +696,121 @@ mod tests {
         }
     }
 
+    #[test]
+    fn folding_constant_generator_matches_natural_polynomial_anchors() {
+        let expected = [
+            (1usize, 0xf20c_0dfeu64, 0x493c_7d27u64),
+            (2, 0x3da6_d0cb, 0xba4f_c28e),
+            (4, 0x740e_ef02, 0x9e4a_ddf8),
+            (6, 0xc49f_4f67, 0x0715_ce53),
+            (8, 0x6992_cea2, 0x0d3b_6092),
+            (9, 0x7e90_8048, 0xc96c_fdc0),
+        ];
+
+        for (accumulators, expected_low, expected_high) in expected {
+            let distance_bytes = accumulators * 16;
+            let distance_bits = distance_bytes * 8;
+            let constants = generate_folding_constants(distance_bytes);
+
+            assert_eq!(constants.distance_bytes, distance_bytes);
+            assert_eq!(
+                x_pow_mod_normal(distance_bits + 31),
+                x_pow_mod_normal_slow(distance_bits + 31)
+            );
+            assert_eq!(
+                x_pow_mod_normal(distance_bits - 33),
+                x_pow_mod_normal_slow(distance_bits - 33)
+            );
+            assert_eq!(
+                constants.physical_low_multiplier, expected_low,
+                "accumulators={accumulators}"
+            );
+            assert_eq!(
+                constants.physical_high_multiplier, expected_high,
+                "accumulators={accumulators}"
+            );
+        }
+    }
+
+    #[test]
+    fn generated_folding_constants_match_scalar_crc_for_all_basis_blocks() {
+        let zero = Fold128 {
+            physical_low: 0,
+            physical_high: 0,
+        };
+
+        for accumulators in FOLD_ACCUMULATOR_COUNTS {
+            let distance_bytes = accumulators * 16;
+            let constants = generate_folding_constants(distance_bytes);
+
+            for stream_bit in 0..128 {
+                let first = Fold128::basis(stream_bit);
+                let folded = fold128_reference(first, zero, constants);
+                let expected_stream = scalar_stream_for_fold(first, zero, distance_bytes);
+                let actual = raw_crc_after(0, &folded.to_le_bytes());
+                let expected = raw_crc_after(0, &expected_stream);
+
+                assert_eq!(
+                    actual, expected,
+                    "accumulators={accumulators} stream_bit={stream_bit}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn generated_folding_constants_match_scalar_crc_for_blocks() {
+        let bytes = deterministic_bytes(32);
+        let mut first_block = [0u8; 16];
+        let mut next_block = [0u8; 16];
+        first_block.copy_from_slice(&bytes[..16]);
+        next_block.copy_from_slice(&bytes[16..]);
+
+        let cases = [
+            (
+                Fold128::from_le_bytes(&first_block),
+                Fold128::from_le_bytes(&next_block),
+            ),
+            (
+                Fold128::from_le_bytes(&[u8::MAX; 16]),
+                Fold128::from_le_bytes(&[0u8; 16]),
+            ),
+            (
+                Fold128::from_le_bytes(&[0u8; 16]),
+                Fold128::from_le_bytes(&[u8::MAX; 16]),
+            ),
+        ];
+
+        for accumulators in FOLD_ACCUMULATOR_COUNTS {
+            let distance_bytes = accumulators * 16;
+            let constants = generate_folding_constants(distance_bytes);
+
+            for (first, next) in cases {
+                let folded = fold128_reference(first, next, constants);
+                let expected_stream = scalar_stream_for_fold(first, next, distance_bytes);
+
+                assert_eq!(
+                    raw_crc_after(0, &folded.to_le_bytes()),
+                    raw_crc_after(0, &expected_stream),
+                    "accumulators={accumulators} first={first:?} next={next:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "development-time constant generator"]
+    fn print_pmull_folding_constants() {
+        for accumulators in FOLD_ACCUMULATOR_COUNTS {
+            let constants = generate_folding_constants(accumulators * 16);
+            println!(
+                "accumulators={accumulators} distance={} low={:#010x} high={:#010x}",
+                constants.distance_bytes,
+                constants.physical_low_multiplier,
+                constants.physical_high_multiplier
+            );
+        }
+    }
     #[test]
     fn known_crc32c_vector() {
         assert_eq!(crc32c(b"123456789"), 0xe306_9283);
