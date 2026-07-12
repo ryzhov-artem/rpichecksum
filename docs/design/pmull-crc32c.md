@@ -1,4 +1,4 @@
-# PMULL CRC32C Experiment Roadmap
+# PMULL CRC32C Design and Status
 
 ## Context
 
@@ -39,9 +39,10 @@ only by:
 RPICHECKSUM_BACKEND=aarch64-pmull
 ```
 
-Automatic backend selection still chooses `Aarch64Crc` when available. The PMULL
-override currently validates PMULL availability and delegates checksum
-calculation to the existing CRC/scalar path.
+Automatic backend selection still chooses `Aarch64Crc` when available. For
+large inputs, the explicit PMULL backend computes four chunk CRCs through the
+existing CRC/scalar path and combines them with the verified PMULL polynomial
+candidate.
 
 ### CRC32C Combine Reference
 
@@ -61,40 +62,79 @@ The current implementation is pure safe Rust. It advances raw CRC state by zero
 bytes using GF(2) matrix exponentiation and validates the result against the
 scalar CRC implementation.
 
-## Next Milestones
+## Completed PMULL Math and Backend Work
 
 ### PMULL Multiply/Reduce Candidate
 
-Implement and test PMULL-backed polynomial multiply and reduction helpers for the
-reflected CRC32C model. These helpers should remain isolated until their outputs
-match trusted scalar references across broad test coverage.
+The core includes independent scalar carry-less multiplication and reflected
+CRC32C reduction references. PMULL-backed multiplication is verified against
+them across fixed and deterministic values.
 
 ### PMULL-Backed Combine Candidate
 
-Replace the inner multiplication/reduction step in the combine path with a
-PMULL-backed implementation, while keeping the public `crc32c_combine` behavior
-bit-for-bit identical to the safe reference.
+The PMULL-backed combine candidate uses the same public combine formula and is
+verified against matrix advancement, concatenated input, and seeded CRC
+behavior.
 
-### CRC+PMULL Multi-Lane Backend
+### CRC+PMULL Chunked Backend
 
-Build an experimental backend that splits large inputs into independent chunks,
-uses AArch64 CRC instructions per chunk, and combines the chunk CRCs with the
-PMULL-backed combine candidate. This should be benchmarked against the existing
-single-chain CRC backend before any automatic selection is considered.
+The explicit backend splits large inputs into four chunks, computes each chunk
+with the existing CRC/scalar path, and combines them with PMULL. The CLI and
+benchmark matrix compare it directly with `scalar` and `aarch64-crc`.
 
-### Pure PMULL Folding Research
+## Pure PMULL Folding Plan
 
-Research a pure PMULL folding backend that processes larger blocks with
-precomputed constants and reduces the accumulator to the final CRC32C value.
-Constants must be generated or verified against the reflected transition model;
-they should not be copied blindly from unrelated CRC implementations.
+The next experiment keeps the current chunked backend as a baseline and develops
+a separate PMULL bulk-folding path. CRC instructions may reduce the final
+128-bit accumulator and handle tails on CPUs that expose both features.
+
+### F1: Reference 128-Bit Representation
+
+Add a safe, test-only two-lane representation and prove physical lane order, raw
+seed placement, little-endian block mapping, and all 128 one-bit basis blocks.
+No runtime PMULL behavior changes in this step.
+
+### F2: Generated Folding Constants
+
+Generate constants from the full polynomial `0x11edc6f41` using independent
+carry-less multiplication, polynomial division, reduction, bit reversal, and
+`x^d mod G`. Cover one, two, four, six, eight, and nine accumulators, and
+verify every value through natural polynomial division and the scalar CRC
+transition model.
+
+### F3: One-Accumulator Folding Candidate
+
+Add a private AArch64 C candidate compiled with
+`-march=armv8-a+crypto+crc`. Fold 16-byte blocks with PMULL and PMULL2, reduce
+the final accumulator with CRC instructions, and handle tails with unaligned-safe
+loads. This milestone is for correctness, not speed.
+
+### F4: Multi-Accumulator Folding and Fusion
+
+Add independent four-, six-, eight-, and nine-accumulator candidates with
+generated revisit-distance and collapse-tree constants. Benchmark pure folding
+separately from a hybrid CRC+PMULL fusion candidate.
+
+### F5: Correctness and Performance Gates
+
+Compare every candidate with scalar and AArch64 CRC results across exhaustive
+short lengths, boundaries, offsets, seeds, deterministic and random inputs, and
+incremental splits. Performance runs must warm up, pin a core, run long enough
+for stable measurements, record hardware state, and cover 256 B through 32 MiB.
+
+### F6: Explicit Backend Decision
+
+Only after F1-F5 pass should
+`RPICHECKSUM_BACKEND=aarch64-pmull-fold` be considered. It must require runtime
+PMULL and CRC support if CRC instructions remain in the epilogue, and it must
+not be selected by `auto` without a reproducible win over `Aarch64Crc` for a
+documented size range.
 
 ## Safety Rule
 
-No PMULL checksum code should be selected by `auto` until it is proven correct
-against the scalar reference and benchmarked on target Raspberry Pi hardware.
-Until then, PMULL paths must remain explicit, experimental, and easy to compare
-against `scalar` and `aarch64-crc`.
+Folding constants are generated and independently verified, not copied as
+unexplained hexadecimal values. No PMULL checksum code is selected by `auto`
+until it is proven correct and benchmarked on target Raspberry Pi hardware.
 
 ## Validation Commands
 
