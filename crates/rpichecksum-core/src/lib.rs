@@ -3,6 +3,7 @@ pub enum Crc32cBackend {
     Scalar,
     Aarch64Crc,
     Aarch64Pmull,
+    Aarch64PmullFold,
 }
 
 impl Crc32cBackend {
@@ -11,6 +12,7 @@ impl Crc32cBackend {
             Self::Scalar => "scalar",
             Self::Aarch64Crc => "aarch64-crc",
             Self::Aarch64Pmull => "aarch64-pmull",
+            Self::Aarch64PmullFold => "aarch64-pmull-fold",
         }
     }
 }
@@ -21,6 +23,7 @@ enum BackendOverride {
     Scalar,
     Aarch64Crc,
     Aarch64Pmull,
+    Aarch64PmullFold,
 }
 
 impl BackendOverride {
@@ -30,6 +33,7 @@ impl BackendOverride {
             Self::Scalar => "scalar",
             Self::Aarch64Crc => "aarch64-crc",
             Self::Aarch64Pmull => "aarch64-pmull",
+            Self::Aarch64PmullFold => "aarch64-pmull-fold",
         }
     }
 }
@@ -96,6 +100,10 @@ pub fn crc32c_with_seed_and_backend(seed: u32, bytes: &[u8], backend: Crc32cBack
             crc32c_aarch64_pmull_with_seed(seed, bytes)
         }
         Crc32cBackend::Aarch64Pmull => crc32c_best_non_pmull_with_seed(seed, bytes),
+        Crc32cBackend::Aarch64PmullFold if aarch64_pmull_fold_runtime_available() => {
+            crc32c_aarch64_pmull_fold_with_seed(seed, bytes)
+        }
+        Crc32cBackend::Aarch64PmullFold => crc32c_best_non_pmull_with_seed(seed, bytes),
     }
 }
 
@@ -129,6 +137,15 @@ pub fn backend() -> Crc32cBackend {
         BackendOverride::Aarch64Pmull => {
             if aarch64_pmull_runtime_available() {
                 Crc32cBackend::Aarch64Pmull
+            } else if aarch64_crc_runtime_available() {
+                Crc32cBackend::Aarch64Crc
+            } else {
+                Crc32cBackend::Scalar
+            }
+        }
+        BackendOverride::Aarch64PmullFold => {
+            if aarch64_pmull_fold_runtime_available() {
+                Crc32cBackend::Aarch64PmullFold
             } else if aarch64_crc_runtime_available() {
                 Crc32cBackend::Aarch64Crc
             } else {
@@ -196,6 +213,11 @@ fn crc32c_aarch64_pmull_chunked_with_seed(seed: u32, bytes: &[u8]) -> u32 {
     checksum
 }
 
+fn crc32c_aarch64_pmull_fold_with_seed(seed: u32, bytes: &[u8]) -> u32 {
+    crc32c_pmull_multi_candidate(9, seed, bytes)
+        .unwrap_or_else(|| crc32c_best_non_pmull_with_seed(seed, bytes))
+}
+
 pub fn aarch64_crc_runtime_available() -> bool {
     aarch64_crc_compiled() && aarch64_crc_detected()
 }
@@ -210,6 +232,14 @@ pub fn aarch64_pmull_runtime_available() -> bool {
 
 pub fn aarch64_pmull_compiled() -> bool {
     cfg!(rpichecksum_aarch64_pmull_c)
+}
+
+pub fn aarch64_pmull_fold_runtime_available() -> bool {
+    aarch64_pmull_fold_compiled() && aarch64_pmull_detected() && aarch64_crc_runtime_available()
+}
+
+pub fn aarch64_pmull_fold_compiled() -> bool {
+    cfg!(rpichecksum_aarch64_pmull_multi_c)
 }
 
 pub fn aarch64_pmull_probe_passes() -> bool {
@@ -437,6 +467,7 @@ fn parse_backend_override(value: &str) -> Option<BackendOverride> {
         "scalar" => Some(BackendOverride::Scalar),
         "aarch64-crc" => Some(BackendOverride::Aarch64Crc),
         "aarch64-pmull" => Some(BackendOverride::Aarch64Pmull),
+        "aarch64-pmull-fold" => Some(BackendOverride::Aarch64PmullFold),
         _ => None,
     }
 }
@@ -1817,6 +1848,10 @@ mod tests {
             parse_backend_override("aarch64-pmull"),
             Some(BackendOverride::Aarch64Pmull)
         );
+        assert_eq!(
+            parse_backend_override("aarch64-pmull-fold"),
+            Some(BackendOverride::Aarch64PmullFold)
+        );
         assert_eq!(parse_backend_override("hardware"), None);
     }
 
@@ -1835,6 +1870,39 @@ mod tests {
             crc32c_with_backend(&data, Crc32cBackend::Aarch64Pmull),
             crc32c_scalar_reference(&data)
         );
+        assert_eq!(
+            crc32c_with_backend(&data, Crc32cBackend::Aarch64PmullFold),
+            crc32c_scalar_reference(&data)
+        );
+    }
+
+    #[test]
+    fn explicit_pmull_fold_backend_matches_scalar_reference() {
+        let seeds = [0, 1, 0x1234_abcd, 0xdead_beef, u32::MAX];
+        let sizes = [0usize, 1, 15, 16, 17, 255, 256, 4096, 65_536, 1_048_576];
+
+        for size in sizes {
+            let data = deterministic_bytes(size);
+            for seed in seeds {
+                assert_eq!(
+                    crc32c_with_seed_and_backend(seed, &data, Crc32cBackend::Aarch64PmullFold),
+                    crc32c_scalar_reference_with_seed(seed, &data),
+                    "seed={seed:#010x} size={size}"
+                );
+            }
+        }
+
+        let padded = deterministic_bytes(65_536 + 64);
+        for offset in 1..=63 {
+            let slice = &padded[offset..offset + 65_536];
+            assert_eq!(
+                crc32c_with_backend(slice, Crc32cBackend::Aarch64PmullFold),
+                crc32c_scalar_reference(slice),
+                "offset={offset}"
+            );
+        }
+
+        assert_ne!(detected_backend(), Crc32cBackend::Aarch64PmullFold);
     }
 
     #[test]

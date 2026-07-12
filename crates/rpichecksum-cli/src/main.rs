@@ -7,7 +7,8 @@ use std::time::Instant;
 
 use rpichecksum_core::{
     aarch64_crc_compiled, aarch64_crc_detected, aarch64_crc_runtime_available,
-    aarch64_pmull_compiled, aarch64_pmull_detected, aarch64_pmull_probe_passes,
+    aarch64_pmull_compiled, aarch64_pmull_detected, aarch64_pmull_fold_compiled,
+    aarch64_pmull_fold_runtime_available, aarch64_pmull_probe_passes,
     aarch64_pmull_runtime_available, backend, crc32c_with_seed, crc32c_with_seed_and_backend,
     detected_backend, environment_override, Crc32cBackend,
 };
@@ -76,11 +77,19 @@ fn cmd_info() {
         yes_no(aarch64_pmull_runtime_available())
     );
     println!(
+        "aarch64_pmull_fold_compiled: {}",
+        yes_no(aarch64_pmull_fold_compiled())
+    );
+    println!(
+        "aarch64_pmull_fold_runtime: {}",
+        yes_no(aarch64_pmull_fold_runtime_available())
+    );
+    println!(
         "aarch64_pmull_probe: {}",
         yes_no(aarch64_pmull_probe_passes())
     );
     println!("deb_arch: {}", deb_arch());
-    println!("note: v0.1 uses PMULL only for probe validation");
+    println!("note: PMULL backends are explicit experiments; auto uses AArch64 CRC");
 }
 
 fn cmd_crc32c(args: &[String]) -> Result<(), CliError> {
@@ -196,6 +205,12 @@ fn cmd_bench(args: &[String]) -> Result<(), CliError> {
             run_bench_case(
                 "aarch64-pmull",
                 Crc32cBackend::Aarch64Pmull,
+                &buffer,
+                bench.iterations,
+            ),
+            run_bench_case(
+                "aarch64-pmull-fold",
+                Crc32cBackend::Aarch64PmullFold,
                 &buffer,
                 bench.iterations,
             ),
