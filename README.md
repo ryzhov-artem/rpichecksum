@@ -194,10 +194,12 @@ sudo packaging/deb/smoke-install.sh --system dist/rpichecksum_0.1.3_arm64.deb
 
 ## AArch64 OpenWrt
 
-The OpenWrt profile targets BCM2711/Cortex-A72 hardware
-(`bcm27xx/bcm2711`, `aarch64_cortex-a72`). It uses a static
-`aarch64-unknown-linux-musl` executable with runtime selection between scalar
-code and the AArch64 CRC32C backend. PMULL is not required.
+This build profile was designed for an OpenWrt snapshot based on `r19750`,
+with target `bcm27xx/bcm2711` and package architecture `aarch64_cortex-a72`.
+
+The static `aarch64-unknown-linux-musl` executable uses hardware CRC32C
+when the AArch64 `crc32` CPU feature is available and falls back to scalar
+CRC32C otherwise. PMULL is not required.
 
 Use [`scripts/build-openwrt.sh`](scripts/build-openwrt.sh) to build the executable
 and [`scripts/inspect-openwrt-binary.sh`](scripts/inspect-openwrt-binary.sh) to
