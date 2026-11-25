@@ -43,9 +43,9 @@ AArch64 C backend uses Arm C Language Extensions (ACLE) from `<arm_acle.h>`:
 These are the CRC32C intrinsics. The similarly named `__crc32b/h/w/d`
 intrinsics implement a different polynomial and are not used.
 
-Only the accelerated C compilation unit is compiled with
-`-march=armv8-a+crc`. The Rust code and scalar C backend retain the baseline
-AArch64 target. Rust dispatch selects hardware only when the C backend compiled
+The accelerated C unit uses `-march=armv8-a+crc`. The OpenWrt build uses
+`-march=armv8-a` for scalar C and the generic AArch64 CPU for Rust.
+Rust dispatch selects hardware only when the C backend compiled
 and `std::arch::is_aarch64_feature_detected!("crc")` succeeds at runtime.
 Unaligned multi-byte input is copied with `memcpy`; byte, halfword, word and
 doubleword tails are handled explicitly. PMULL is neither compiled nor needed.
@@ -130,7 +130,9 @@ worktree. It does not assume `.git` is a directory. The build uses:
 - `cargo build --locked --offline --release`
 - target `aarch64-unknown-linux-musl`
 - the same musl compiler as the Rust linker and `build.rs` C compiler
-- `-C target-feature=+crt-static`
+- `-C target-cpu=generic -C target-feature=+crt-static`
+- release C flags supplied by the source, with inherited `CFLAGS` variants
+  cleared
 - no `target-cpu=native`, global CRC, PMULL or crypto feature
 - `RPICHECKSUM_REQUIRE_AARCH64_CRC=1`, which makes a missing C backend fatal
 
@@ -166,11 +168,11 @@ directly:
 scripts/inspect-openwrt-binary.sh /absolute/path/to/rpichecksum
 ```
 
-It requires `file`, `readelf`, `objdump`, `sha256sum`, and `stat`, and fails if
-any are missing. It verifies ELF64, AArch64, little-endian encoding, no ELF
-interpreter, no `NEEDED` libraries, no glibc/C++ symbol versions, all intended
-CRC32C instructions, and no PMULL instruction. A static PIE is acceptable when
-it has no interpreter or required shared libraries.
+It requires `file`, `readelf`, `objdump`, `sha256sum`, and `stat`. It verifies
+a little-endian AArch64 ELF64 executable with an entry point and an executable
+load segment, all intended CRC32C instructions, and the absence of an ELF
+interpreter, `NEEDED` libraries, glibc/C++ symbol versions, and PMULL instructions.
+Both fixed-address static executables and static PIE are supported.
 
 Run library, CLI and release-level tests:
 
@@ -182,10 +184,13 @@ cargo build --locked --offline --release -p rpichecksum-cli
 scripts/test-release-cli.sh /absolute/path/to/static/rpichecksum
 ```
 
-The release script checks empty input, the `123456789` vector, scalar/hardware
-agreement, all important C tail widths, 1 MiB read-buffer boundaries, multiple
-buffers, stdin and file input, manifest creation/verification, changed/missing
-and unreadable input, and rejection of a PMULL backend request.
+The release script requires Bash, standard utilities including `truncate` and
+`readlink -f`, and an AArch64 CPU with CRC32 support. It checks empty input,
+the `123456789` vector, scalar/hardware agreement, C tail widths, 1 MiB
+read-buffer boundaries, multiple buffers, stdin and file input, manifest
+creation and verification, changed or missing files, and rejection of a PMULL
+backend request. The unreadable-input assertion runs only under an
+unprivileged account.
 
 Host success and ELF inspection are not substitutes for execution on the
 test device. The initial real-device startup, dispatch, and known-vector

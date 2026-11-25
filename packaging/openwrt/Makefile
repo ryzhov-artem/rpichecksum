@@ -9,6 +9,12 @@ PKG_MAINTAINER:=Artem R <topmarnet@gmail.com>
 PKGARCH:=aarch64_cortex-a72
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
 
+RPICHECKSUM_BINARY?=
+PKG_FILE_DEPENDS+=$(RPICHECKSUM_BINARY)
+RPICHECKSUM_BINARY_SHA256:=$(if $(RPICHECKSUM_BINARY),\
+  $(word 1,$(shell test -f "$(RPICHECKSUM_BINARY)" && sha256sum < "$(RPICHECKSUM_BINARY)")))
+PKG_PREPARED_DEPENDS+=RPICHECKSUM_BINARY_SHA256
+
 include $(INCLUDE_DIR)/package.mk
 
 define Package/rpichecksum
@@ -25,15 +31,14 @@ define Package/rpichecksum/description
  not install services, startup hooks, scheduled tasks, or network settings.
 endef
 
-RPICHECKSUM_BINARY?=
-
 define Build/Prepare
-	$(if $(RPICHECKSUM_BINARY),,$(error RPICHECKSUM_BINARY must name the inspected static AArch64 musl artifact))
+	test -n "$(RPICHECKSUM_BINARY)" || \
+		{ echo "RPICHECKSUM_BINARY must name the inspected static AArch64 musl artifact" >&2; exit 1; }
 	test -f "$(RPICHECKSUM_BINARY)"
 	test -x "$(RPICHECKSUM_BINARY)"
 	rm -rf "$(PKG_BUILD_DIR)"
 	mkdir -p "$(PKG_BUILD_DIR)"
-	$(CP) "$(RPICHECKSUM_BINARY)" "$(PKG_BUILD_DIR)/rpichecksum"
+	$(INSTALL_BIN) "$(RPICHECKSUM_BINARY)" "$(PKG_BUILD_DIR)/rpichecksum"
 endef
 
 define Build/Compile

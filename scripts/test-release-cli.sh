@@ -3,6 +3,7 @@ set -euo pipefail
 
 usage() {
     echo "usage: scripts/test-release-cli.sh RELEASE_BINARY" >&2
+    echo "requires Bash, standard utilities including truncate and readlink -f, and AArch64 CRC32 hardware" >&2
 }
 
 [[ "$#" -eq 1 ]] || { usage; exit 2; }
@@ -22,7 +23,8 @@ expect_line() {
     }
 }
 
-auto_info="$($binary info)"
+export RPICHECKSUM_BACKEND=auto
+auto_info="$("$binary" info)"
 echo "$auto_info" | grep -Fq 'crc32c_backend: Aarch64Crc'
 echo "$auto_info" | grep -Fq 'aarch64_crc_compiled: yes'
 echo "$auto_info" | grep -Fq 'aarch64_crc_runtime: yes'
@@ -81,13 +83,17 @@ if "$binary" manifest verify "$manifest" > "$tmp/verify-missing.out"; then
 fi
 grep -Fq 'MISSING subdir/boundary.bin' "$tmp/verify-missing.out"
 
-printf 'unreadable' > "$tmp/unreadable.bin"
-chmod 000 "$tmp/unreadable.bin"
-if "$binary" crc32c "$tmp/unreadable.bin" > "$tmp/unreadable.out" 2> "$tmp/unreadable.err"; then
-    echo "unreadable input unexpectedly succeeded" >&2
-    exit 1
+if (( EUID == 0 )); then
+    echo "skipped unreadable-input check (running as root)"
+else
+    printf 'unreadable' > "$tmp/unreadable.bin"
+    chmod 000 "$tmp/unreadable.bin"
+    if "$binary" crc32c "$tmp/unreadable.bin" > "$tmp/unreadable.out" 2> "$tmp/unreadable.err"; then
+        echo "unreadable input unexpectedly succeeded" >&2
+        exit 1
+    fi
+    grep -Eq 'Permission denied|could not read' "$tmp/unreadable.err"
 fi
-grep -Eq 'Permission denied|could not read' "$tmp/unreadable.err"
 
 if "$binary" crc32c "$tmp/does-not-exist" > "$tmp/missing.out" 2> "$tmp/missing.err"; then
     echo "missing input unexpectedly succeeded" >&2

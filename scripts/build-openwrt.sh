@@ -136,7 +136,7 @@ rustup target list --installed --toolchain "$rust_toolchain" | grep -Fxq "$targe
     exit 1
 }
 
-cc_machine="$($musl_cc -dumpmachine)"
+cc_machine="$("$musl_cc" -dumpmachine)"
 [[ "$cc_machine" == aarch64* ]] || {
     echo "musl compiler is not an AArch64 compiler: ${cc_machine}" >&2
     exit 1
@@ -148,12 +148,15 @@ export CARGO_TARGET_DIR="$target_dir"
 export CC_aarch64_unknown_linux_musl="$musl_cc"
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$musl_cc"
 export RPICHECKSUM_REQUIRE_AARCH64_CRC=1
-export RUSTFLAGS="-C target-feature=+crt-static"
-unset CARGO_ENCODED_RUSTFLAGS CFLAGS CFLAGS_aarch64_unknown_linux_musl
+export RUSTFLAGS="-C target-cpu=generic -C target-feature=+crt-static"
+unset CARGO_ENCODED_RUSTFLAGS
 
 (
     cd "$source_root"
-    cargo "+${rust_toolchain}" build \
+    env -u CFLAGS -u HOST_CFLAGS -u TARGET_CFLAGS \
+        -u CFLAGS_aarch64_unknown_linux_musl -u "CFLAGS_${target}" \
+        -u "CC_${target}" -u CRATE_CC_NO_DEFAULTS \
+        cargo "+${rust_toolchain}" build \
         --locked --offline --release --target "$target" -p "$package"
 )
 
@@ -172,7 +175,7 @@ git -C "$source_root" status --porcelain=v1 --untracked-files=normal > "${artifa
 source_state_sha256="$(sha256sum "${artifact_dir}/source-files.sha256" | awk '{print $1}')"
 binary_bytes="$(stat -c %s "$artifact_binary")"
 binary_sha256="$(sha256sum "$artifact_binary" | awk '{print $1}')"
-cc_version="$($musl_cc --version | sed -n '1p')"
+cc_version="$("$musl_cc" --version | sed -n '1p')"
 rust_verbose="$(rustc "+${rust_toolchain}" --version --verbose | tr '\n' ';')"
 cargo_verbose="$(cargo "+${rust_toolchain}" --version --verbose | tr '\n' ';')"
 musl_provenance="${RPICHECKSUM_MUSL_PROVENANCE:-${musl_cc}}"
@@ -195,6 +198,7 @@ musl_provenance="${RPICHECKSUM_MUSL_PROVENANCE:-${musl_cc}}"
     printf 'c_compiler_version=%s\n' "$cc_version"
     printf 'musl_provenance=%s\n' "$musl_provenance"
     printf 'rustflags=%s\n' "$RUSTFLAGS"
+    printf 'c_scalar_flags=%s\n' '-march=armv8-a'
     printf 'c_accelerated_flags=%s\n' '-march=armv8-a+crc (accelerated C unit only)'
     printf 'global_optional_cpu_features=%s\n' 'none'
     printf 'binary_bytes=%s\n' "$binary_bytes"
