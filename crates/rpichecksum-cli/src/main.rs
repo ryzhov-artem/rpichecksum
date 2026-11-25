@@ -6,8 +6,10 @@ use std::process;
 use std::time::Instant;
 
 use rpichecksum_core::{
-    aarch64_crc_detected, aarch64_pmull_detected, backend, crc32c_with_seed,
-    crc32c_with_seed_and_backend, detected_backend, environment_override, Crc32cBackend,
+    aarch64_crc_compiled, aarch64_crc_detected, aarch64_crc_runtime_available,
+    aarch64_pmull_detected, backend, crc32c_with_seed, crc32c_with_seed_and_backend,
+    detected_backend, environment_override, unsupported_backend_override, Crc32cBackend,
+    BACKEND_ENV,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -36,6 +38,14 @@ fn run() -> Result<(), CliError> {
     };
     let args: Vec<String> = args.collect();
 
+    if !matches!(command.as_str(), "-h" | "--help" | "help") {
+        if let Some(value) = unsupported_backend_override() {
+            return Err(CliError::usage(format!(
+                "unsupported {BACKEND_ENV} value {value:?}; expected auto, scalar, or aarch64-crc"
+            )));
+        }
+    }
+
     match command.as_str() {
         "info" => {
             require_no_extra_args(&args, "info")?;
@@ -58,10 +68,15 @@ fn cmd_info() {
     println!("arch: {}", env::consts::ARCH);
     println!("crc32c_backend: {:?}", backend());
     println!("backend_override: {}", environment_override());
+    println!("aarch64_crc_compiled: {}", yes_no(aarch64_crc_compiled()));
     println!("aarch64_crc: {}", yes_no(aarch64_crc_detected()));
+    println!(
+        "aarch64_crc_runtime: {}",
+        yes_no(aarch64_crc_runtime_available())
+    );
     println!("aarch64_pmull: {}", yes_no(aarch64_pmull_detected()));
     println!("deb_arch: {}", deb_arch());
-    println!("note: v0.1 uses CRC hardware, not PMULL");
+    println!("note: v0.1 uses ACLE CRC32C hardware when available; PMULL is not required or used");
 }
 
 fn cmd_crc32c(args: &[String]) -> Result<(), CliError> {
@@ -519,10 +534,10 @@ fn parse_manifest_header(line: &str) -> Result<ManifestHeader, CliError> {
 fn parse_manifest_entry(line: &str) -> Result<ManifestEntry, CliError> {
     let object = JsonObject::parse(line)?;
     let path = object.required_string("path")?;
-    validate_manifest_relative_path(&path)?;
+    validate_manifest_relative_path(path)?;
     let size = object.required_u64("size")?;
     let crc32c = object.required_string("crc32c")?;
-    validate_crc32c_hex(&crc32c)?;
+    validate_crc32c_hex(crc32c)?;
 
     Ok(ManifestEntry {
         path: path.to_owned(),
@@ -959,6 +974,7 @@ impl<'a> JsonParser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
@@ -992,6 +1008,45 @@ mod tests {
         assert_eq!(args.size, 1024);
         assert_eq!(args.iterations, 10);
         assert!(args.compare);
+    }
+
+    #[test]
+    fn checksum_reader_handles_buffer_boundaries_and_multiple_reads() {
+        let lengths = [
+            0,
+            1,
+            BUFFER_SIZE - 1,
+            BUFFER_SIZE,
+            BUFFER_SIZE + 1,
+            BUFFER_SIZE * 2 + 17,
+        ];
+
+        for len in lengths {
+            let data = deterministic_buffer(len).unwrap();
+            assert_eq!(
+                checksum_reader(Cursor::new(&data)).unwrap(),
+                rpichecksum_core::crc32c(&data),
+                "len={len}"
+            );
+        }
+    }
+
+    #[test]
+    fn checksum_reader_reports_read_failures() {
+        struct FailingReader;
+
+        impl Read for FailingReader {
+            fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "fixture failure",
+                ))
+            }
+        }
+
+        let error = checksum_reader(FailingReader).unwrap_err();
+        assert_eq!(error.exit_code, 1);
+        assert!(error.message.contains("read failed"));
     }
 
     #[test]
