@@ -519,24 +519,21 @@ fn write_manifest(root: &Path, entries: &[ManifestEntry], output: &Path) -> Resu
 
 fn read_manifest(path: &Path) -> Result<Manifest, CliError> {
     let file = File::open(path)
-        .map_err(|source| CliError::manifest_parse(format!("{}: {source}", path.display())))?;
+        .map_err(|source| CliError::runtime(format!("{}: {source}", path.display())))?;
     let reader = BufReader::new(file);
     let mut lines = reader.lines();
 
     let Some(header) = lines.next() else {
         return Err(CliError::manifest_parse("manifest is empty"));
     };
-    let header = header
-        .map_err(|source| CliError::manifest_parse(format!("{}: {source}", path.display())))?;
+    let header = header.map_err(|source| manifest_read_error(path, 1, source))?;
     let header = parse_manifest_header(&header)?;
     let mut entries = Vec::new();
     let mut seen_paths = HashSet::new();
 
     for (index, line) in lines.enumerate() {
         let line_number = index + 2;
-        let line = line.map_err(|source| {
-            CliError::manifest_parse(format!("{}:{line_number}: {source}", path.display()))
-        })?;
+        let line = line.map_err(|source| manifest_read_error(path, line_number, source))?;
         if line.trim().is_empty() {
             return Err(CliError::manifest_parse(format!(
                 "{}:{line_number}: blank lines are not allowed",
@@ -564,6 +561,17 @@ fn read_manifest(path: &Path) -> Result<Manifest, CliError> {
         root: header.root,
         entries,
     })
+}
+
+/// Classifies a failure to read a manifest line: content that is not UTF-8
+/// is a malformed manifest (status 2), anything else is an I/O error (1).
+fn manifest_read_error(path: &Path, line_number: usize, source: io::Error) -> CliError {
+    let message = format!("{}:{line_number}: {source}", path.display());
+    if source.kind() == ErrorKind::InvalidData {
+        CliError::manifest_parse(message)
+    } else {
+        CliError::runtime(message)
+    }
 }
 
 fn parse_manifest_header(line: &str) -> Result<ManifestHeader, CliError> {
@@ -1361,6 +1369,24 @@ mod tests {
             assert_eq!(checksum, rpichecksum_core::crc32c(&data), "len={len}");
             assert_eq!(size, len as u64, "len={len}");
         }
+    }
+
+    #[test]
+    fn missing_manifest_is_a_runtime_error() {
+        let fixture = TestFixture::new("missing-manifest");
+        let error = read_manifest(&fixture.path.join("absent.jsonl")).unwrap_err();
+        assert_eq!(error.exit_code, 1);
+    }
+
+    #[test]
+    fn non_utf8_manifest_is_a_parse_error() {
+        let fixture = TestFixture::new("non-utf8-manifest");
+        let manifest = fixture.path.join("manifest.jsonl");
+        fs::write(&manifest, b"\xff\n").unwrap();
+
+        let error = read_manifest(&manifest).unwrap_err();
+        assert_eq!(error.exit_code, 2);
+        assert!(error.message.contains(":1:"), "message={}", error.message);
     }
 
     #[test]

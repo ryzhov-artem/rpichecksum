@@ -124,7 +124,7 @@ simple and portable while the package is still young.
 Verification exits with:
 
 - `0` when all entries are OK.
-- `1` when any entry is failed or missing.
+- `1` when any entry is failed or missing, or the manifest cannot be read.
 - `2` for usage or manifest parse errors.
 
 ## Raspberry Pi Validation
