@@ -152,7 +152,8 @@ fn cmd_manifest_create(args: &[String]) -> Result<(), CliError> {
     write_manifest(&root, &entries, &output)
 }
 
-const MANIFEST_VERIFY_USAGE: &str = "usage: rpichecksum manifest verify FILE [--root DIR]";
+const MANIFEST_VERIFY_USAGE: &str =
+    "usage: rpichecksum manifest verify FILE [--root DIR] [--strict]";
 
 fn cmd_manifest_verify(args: &[String]) -> Result<(), CliError> {
     let verify = parse_manifest_verify_args(args)?;
@@ -182,12 +183,27 @@ fn cmd_manifest_verify(args: &[String]) -> Result<(), CliError> {
         }
     }
 
-    outln!(
-        "summary: ok={ok} failed={failed} missing={missing} total={}",
-        manifest.entries.len()
-    );
+    let mut extra = 0usize;
+    if verify.strict {
+        for path in find_extra_files(&manifest.root, &manifest.entries)? {
+            extra += 1;
+            outln!("EXTRA   {path}");
+        }
+    }
 
-    if failed == 0 && missing == 0 {
+    if verify.strict {
+        outln!(
+            "summary: ok={ok} failed={failed} missing={missing} extra={extra} total={}",
+            manifest.entries.len()
+        );
+    } else {
+        outln!(
+            "summary: ok={ok} failed={failed} missing={missing} total={}",
+            manifest.entries.len()
+        );
+    }
+
+    if failed == 0 && missing == 0 && extra == 0 {
         Ok(())
     } else {
         Err(CliError::quiet(1))
@@ -197,10 +213,12 @@ fn cmd_manifest_verify(args: &[String]) -> Result<(), CliError> {
 fn parse_manifest_verify_args(args: &[String]) -> Result<VerifyArgs, CliError> {
     let mut manifest = None;
     let mut root = None;
+    let mut strict = false;
     let mut index = 0;
 
     while index < args.len() {
         match args[index].as_str() {
+            "--strict" => strict = true,
             "--root" => {
                 index += 1;
                 let Some(value) = args.get(index) else {
@@ -224,7 +242,29 @@ fn parse_manifest_verify_args(args: &[String]) -> Result<VerifyArgs, CliError> {
     Ok(VerifyArgs {
         manifest: manifest.ok_or_else(|| CliError::usage(MANIFEST_VERIFY_USAGE))?,
         root,
+        strict,
     })
+}
+
+/// Lists regular files under `root` that the manifest does not mention,
+/// sorted by path. Symlinks are skipped, exactly as `manifest create` does.
+fn find_extra_files(root: &Path, entries: &[ManifestEntry]) -> Result<Vec<String>, CliError> {
+    let recorded: HashSet<PathBuf> = entries
+        .iter()
+        .map(|entry| normalized_manifest_path(&entry.path))
+        .collect();
+    let mut files = Vec::new();
+    collect_regular_files(root, &mut files)?;
+
+    let mut extra: Vec<String> = files
+        .iter()
+        .filter_map(|file| file.strip_prefix(root).ok())
+        .filter(|relative| !recorded.contains(*relative))
+        .map(|relative| relative.to_string_lossy().into_owned())
+        .collect();
+    extra.sort();
+
+    Ok(extra)
 }
 
 /// Resolves a `--root` override the same way `manifest create` resolves its
@@ -894,7 +934,7 @@ fn print_usage() -> Result<(), CliError> {
     outln!("  rpichecksum crc32c FILE...");
     outln!("  rpichecksum crc32c -");
     outln!("  rpichecksum manifest create PATH --output FILE");
-    outln!("  rpichecksum manifest verify FILE [--root DIR]");
+    outln!("  rpichecksum manifest verify FILE [--root DIR] [--strict]");
     outln!("  rpichecksum bench --size BYTES --iterations N [--compare]");
     Ok(())
 }
@@ -984,6 +1024,7 @@ enum VerifyResult {
 struct VerifyArgs {
     manifest: String,
     root: Option<String>,
+    strict: bool,
 }
 
 #[derive(Debug)]
@@ -1637,6 +1678,59 @@ mod tests {
         ])
         .unwrap_err();
         assert_eq!(error.exit_code, 1);
+    }
+
+    #[test]
+    fn manifest_verify_args_accept_strict() {
+        let args = ["--strict".to_owned(), "m.jsonl".to_owned()];
+        let parsed = parse_manifest_verify_args(&args).unwrap();
+        assert!(parsed.strict);
+        assert!(!parse_manifest_verify_args(&args[1..]).unwrap().strict);
+    }
+
+    #[test]
+    fn manifest_verify_strict_reports_extra_files() {
+        let fixture = TestFixture::new("strict-extra");
+        let root = fixture.path.join("data");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub/item.txt"), b"stable").unwrap();
+        let manifest_path = fixture.path.join("manifest.jsonl");
+        create_manifest_for_test(&root, &manifest_path);
+        let manifest_arg = manifest_path.display().to_string();
+        let strict = [manifest_arg.clone(), "--strict".to_owned()];
+
+        cmd_manifest_verify(&strict).unwrap();
+
+        fs::write(root.join("sub/new.txt"), b"added").unwrap();
+        fs::write(root.join("a.txt"), b"added").unwrap();
+        let manifest = read_manifest(&manifest_path).unwrap();
+        assert_eq!(
+            find_extra_files(&manifest.root, &manifest.entries).unwrap(),
+            ["a.txt", "sub/new.txt"]
+        );
+
+        // Extra files fail only in strict mode.
+        cmd_manifest_verify(std::slice::from_ref(&manifest_arg)).unwrap();
+        assert_eq!(cmd_manifest_verify(&strict).unwrap_err().exit_code, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_verify_strict_ignores_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = TestFixture::new("strict-symlink");
+        let root = fixture.path.join("data");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("item.txt"), b"stable").unwrap();
+        let manifest_path = fixture.path.join("manifest.jsonl");
+        create_manifest_for_test(&root, &manifest_path);
+
+        symlink(root.join("item.txt"), root.join("link.txt")).unwrap();
+        let manifest = read_manifest(&manifest_path).unwrap();
+        assert!(find_extra_files(&manifest.root, &manifest.entries)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

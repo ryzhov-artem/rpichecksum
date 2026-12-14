@@ -81,6 +81,13 @@ Verify a tree that was moved or copied elsewhere, ignoring the recorded root:
 rpichecksum manifest verify data.rpichecksum.jsonl --root /mnt/backup/data
 ```
 
+Also report files added since the manifest was created, as `EXTRA` lines that
+fail verification:
+
+```sh
+rpichecksum manifest verify data.rpichecksum.jsonl --strict
+```
+
 Run a benchmark:
 
 ```sh
@@ -131,7 +138,8 @@ simple and portable while the package is still young.
 Verification exits with:
 
 - `0` when all entries are OK.
-- `1` when any entry is failed or missing, or the manifest cannot be read.
+- `1` when any entry is failed or missing, any file is extra under `--strict`,
+  or the manifest cannot be read.
 - `2` for usage or manifest parse errors.
 
 ## Raspberry Pi Validation
