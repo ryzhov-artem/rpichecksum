@@ -11,9 +11,10 @@ use std::process;
 use std::time::{Duration, Instant};
 
 use rpichecksum_core::{
-    aarch64_crc_detected, aarch64_pmull_detected, backend, crc32c_with_seed,
-    crc32c_with_seed_and_backend, detected_backend, environment_override,
-    unsupported_backend_override, x86_sse42_detected, Crc32cBackend, BACKEND_ENV,
+    aarch64_crc_compiled, aarch64_crc_detected, aarch64_crc_runtime_available,
+    aarch64_pmull_detected, backend, crc32c_with_seed, crc32c_with_seed_and_backend,
+    detected_backend, environment_override, unsupported_backend_override, x86_sse42_detected,
+    Crc32cBackend, BACKEND_ENV,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -101,7 +102,12 @@ fn cmd_info() -> Result<(), CliError> {
     outln!("arch: {}", env::consts::ARCH);
     outln!("crc32c_backend: {}", backend());
     outln!("backend_override: {}", environment_override());
+    outln!("aarch64_crc_compiled: {}", yes_no(aarch64_crc_compiled()));
     outln!("aarch64_crc: {}", yes_no(aarch64_crc_detected()));
+    outln!(
+        "aarch64_crc_runtime: {}",
+        yes_no(aarch64_crc_runtime_available())
+    );
     outln!("aarch64_pmull: {}", yes_no(aarch64_pmull_detected()));
     outln!("x86_sse42: {}", yes_no(x86_sse42_detected()));
     outln!("deb_arch: {}", deb_arch());
@@ -902,7 +908,7 @@ fn parse_manifest_header(line: &str) -> Result<ManifestHeader, CliError> {
 fn parse_manifest_entry(line: &str) -> Result<ManifestEntry, CliError> {
     let object = JsonObject::parse(line)?;
     let path = object.required_string("path")?;
-    validate_manifest_relative_path(&path)?;
+    validate_manifest_relative_path(path)?;
     let size = object.required_u64("size")?;
     let crc32c = parse_crc32c_hex(object.required_string("crc32c")?)?;
 
@@ -1895,7 +1901,15 @@ mod tests {
 
     #[test]
     fn checksum_reader_counts_bytes_read() {
-        for len in [0, 1, BUFFER_SIZE, BUFFER_SIZE + 17] {
+        for len in [
+            0,
+            1,
+            BUFFER_SIZE - 1,
+            BUFFER_SIZE,
+            BUFFER_SIZE + 1,
+            BUFFER_SIZE + 17,
+            BUFFER_SIZE * 2 + 17,
+        ] {
             let data = deterministic_buffer(len).unwrap();
             let (checksum, size) = checksum_reader_with_size(Cursor::new(&data)).unwrap();
             assert_eq!(checksum, rpichecksum_core::crc32c(&data), "len={len}");

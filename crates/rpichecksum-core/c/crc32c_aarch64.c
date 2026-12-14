@@ -4,6 +4,12 @@
 #include <arm_acle.h>
 #include <string.h>
 
+/*
+ * ACLE's __crc32c* family implements CRC32C (the Castagnoli polynomial).
+ * Keep this implementation in its own -march=armv8-a+crc compilation unit;
+ * callers dispatch here only after the AArch64 runtime feature check passes.
+ * memcpy keeps the multi-byte loads valid for unaligned input.
+ */
 uint32_t rpichecksum_crc32c_aarch64(uint32_t seed, const uint8_t *data,
                                     size_t len) {
     uint32_t crc = ~seed;

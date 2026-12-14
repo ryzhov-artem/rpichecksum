@@ -29,6 +29,11 @@ On Raspberry Pi 5, the expected backend is `aarch64-crc`. v0.1 uses the ARM CRC
 instructions. PMULL may be detected and reported by `info`, but PMULL is not
 used in v0.1.
 
+`info` separately reports whether the ACLE C backend was compiled, whether the
+processor advertises `crc`, and whether the accelerated backend is usable. An
+unsupported `RPICHECKSUM_BACKEND` value is rejected rather than silently
+treated as `auto`.
+
 For comparison testing, the runtime backend can be overridden:
 
 ```sh
@@ -212,6 +217,20 @@ For a real install/remove smoke test on a disposable target:
 ```sh
 sudo packaging/deb/smoke-install.sh --system dist/rpichecksum_0.1.3_arm64.deb
 ```
+
+## AArch64 OpenWrt
+
+This build profile was designed for an OpenWrt snapshot based on `r19750`,
+with target `bcm27xx/bcm2711` and package architecture `aarch64_cortex-a72`.
+
+The static `aarch64-unknown-linux-musl` executable uses hardware CRC32C
+when the AArch64 `crc32` CPU feature is available and falls back to scalar
+CRC32C otherwise. PMULL is not required.
+
+Use [`scripts/build-openwrt.sh`](scripts/build-openwrt.sh) to build the executable
+and [`scripts/inspect-openwrt-binary.sh`](scripts/inspect-openwrt-binary.sh) to
+inspect it. SDK requirements and hardware-family settings are documented in
+[`packaging/openwrt/README.md`](packaging/openwrt/README.md).
 
 ## Roadmap
 
