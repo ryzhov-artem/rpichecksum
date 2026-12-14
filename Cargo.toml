@@ -11,3 +11,12 @@ edition = "2021"
 license = "MIT"
 authors = ["Artem R <topmarnet@gmail.com>"]
 repository = ""
+
+# Release binaries ship to small devices (OpenWrt, Raspberry Pi): optimize the
+# whole program and keep the static binary small. The CLI never relies on
+# unwinding, so panics abort.
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
