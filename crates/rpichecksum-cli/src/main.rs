@@ -48,9 +48,12 @@ fn main() {
 }
 
 fn report_error(error: &CliError) {
+    // Ignore write failures: there is nowhere left to report them.
     if !error.message.is_empty() {
-        // Ignore failures: there is nowhere left to report them.
         let _ = writeln!(io::stderr(), "{error}");
+    }
+    if error.show_usage {
+        let _ = writeln!(io::stderr(), "\n{USAGE}");
     }
 }
 
@@ -63,7 +66,7 @@ fn run() -> Result<(), CliError> {
 
     if !matches!(command.as_str(), "-h" | "--help" | "help") {
         if let Some(value) = unsupported_backend_override() {
-            return Err(CliError::usage(format!(
+            return Err(CliError::invalid_input(format!(
                 "unsupported {BACKEND_ENV} value {value:?}; \
                  expected auto, scalar, aarch64-crc, or x86-sse42"
             )));
@@ -1083,14 +1086,17 @@ fn deb_arch() -> &'static str {
     }
 }
 
+const USAGE: &str = "\
+Usage:
+  rpichecksum info
+  rpichecksum crc32c FILE...
+  rpichecksum crc32c -
+  rpichecksum manifest create PATH --output FILE
+  rpichecksum manifest verify FILE [--root DIR] [--strict]
+  rpichecksum bench --size BYTES --iterations N [--runs N] [--compare]";
+
 fn print_usage() -> Result<(), CliError> {
-    outln!("Usage:");
-    outln!("  rpichecksum info");
-    outln!("  rpichecksum crc32c FILE...");
-    outln!("  rpichecksum crc32c -");
-    outln!("  rpichecksum manifest create PATH --output FILE");
-    outln!("  rpichecksum manifest verify FILE [--root DIR] [--strict]");
-    outln!("  rpichecksum bench --size BYTES --iterations N [--runs N] [--compare]");
+    outln!("{USAGE}");
     Ok(())
 }
 
@@ -1098,6 +1104,9 @@ fn print_usage() -> Result<(), CliError> {
 struct CliError {
     exit_code: i32,
     message: String,
+    /// Print the usage text after the message: set for errors in how the
+    /// command line was written, where the synopsis helps fix it.
+    show_usage: bool,
 }
 
 impl CliError {
@@ -1105,6 +1114,7 @@ impl CliError {
         Self {
             exit_code: 2,
             message: message.into(),
+            show_usage: true,
         }
     }
 
@@ -1112,14 +1122,22 @@ impl CliError {
         Self {
             exit_code: 1,
             message: message.into(),
+            show_usage: false,
+        }
+    }
+
+    /// Invalid input other than the command line, such as a malformed
+    /// manifest or environment variable: status 2 without the usage text.
+    fn invalid_input(message: impl Into<String>) -> Self {
+        Self {
+            exit_code: 2,
+            message: message.into(),
+            show_usage: false,
         }
     }
 
     fn manifest_parse(message: impl Into<String>) -> Self {
-        Self {
-            exit_code: 2,
-            message: message.into(),
-        }
+        Self::invalid_input(message)
     }
 
     fn stdout(error: io::Error) -> Self {
@@ -1140,6 +1158,7 @@ impl CliError {
         Self {
             exit_code,
             message: String::new(),
+            show_usage: false,
         }
     }
 }
@@ -1631,6 +1650,15 @@ mod tests {
             format_status_line("FAILED", "plain", Some("bad\nreason")),
             "\\FAILED  plain  bad\\nreason"
         );
+    }
+
+    #[test]
+    fn only_command_line_errors_show_usage() {
+        assert!(CliError::usage("bad").show_usage);
+        assert!(!CliError::manifest_parse("bad").show_usage);
+        assert!(!CliError::invalid_input("bad").show_usage);
+        assert!(!CliError::runtime("bad").show_usage);
+        assert_eq!(CliError::invalid_input("bad").exit_code, 2);
     }
 
     #[test]
