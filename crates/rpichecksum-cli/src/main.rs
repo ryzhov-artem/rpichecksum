@@ -64,7 +64,11 @@ fn run() -> Result<(), CliError> {
     };
     let args: Vec<String> = args.collect();
 
-    if !matches!(command.as_str(), "-h" | "--help" | "help") {
+    // Help and version must work even when the environment is misconfigured.
+    if !matches!(
+        command.as_str(),
+        "-h" | "--help" | "help" | "-V" | "--version"
+    ) {
         if let Some(value) = unsupported_backend_override() {
             return Err(CliError::invalid_input(format!(
                 "unsupported {BACKEND_ENV} value {value:?}; \
@@ -82,6 +86,11 @@ fn run() -> Result<(), CliError> {
         "manifest" => cmd_manifest(&args),
         "bench" => cmd_bench(&args),
         "-h" | "--help" | "help" => print_usage(),
+        "-V" | "--version" => {
+            require_no_extra_args(&args, &command)?;
+            outln!("rpichecksum {VERSION}");
+            Ok(())
+        }
         other => Err(CliError::usage(format!("unknown command: {other}"))),
     }
 }
@@ -1093,7 +1102,8 @@ Usage:
   rpichecksum crc32c -
   rpichecksum manifest create PATH --output FILE
   rpichecksum manifest verify FILE [--root DIR] [--strict]
-  rpichecksum bench --size BYTES --iterations N [--runs N] [--compare]";
+  rpichecksum bench --size BYTES --iterations N [--runs N] [--compare]
+  rpichecksum --help | --version";
 
 fn print_usage() -> Result<(), CliError> {
     outln!("{USAGE}");

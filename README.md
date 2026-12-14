@@ -47,6 +47,9 @@ Supported values:
 
 ## CLI
 
+Print the version with `rpichecksum --version`, or the usage summary with
+`rpichecksum --help`.
+
 Print runtime information:
 
 ```sh
