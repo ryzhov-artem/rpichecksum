@@ -1,3 +1,23 @@
+//! CRC32C (Castagnoli) checksums with runtime dispatch between a portable
+//! implementation and CPU instructions (AArch64 CRC, x86_64 SSE4.2).
+//!
+//! # Why the kernels are written in C
+//!
+//! The checksum kernels live in `c/` and are compiled by `build.rs`, although
+//! Rust intrinsics with `#[target_feature]` could express them. This is
+//! deliberate:
+//!
+//! - Each accelerated kernel is its own C translation unit compiled with its
+//!   own ISA flag (`-march=armv8-a+crc`, `-msse4.2`), so optional instructions
+//!   cannot leak into code that runs before runtime feature detection.
+//! - Release checks inspect the binary for the expected CRC instructions, and
+//!   C kernels give a stable, compiler-independent shape to inspect.
+//! - The experimental PMULL folding kernels are C as well; keeping every
+//!   kernel in one language keeps the build and the dispatch uniform.
+//!
+//! Rust owns everything else: safe slice-based APIs, feature detection,
+//! backend selection, and tests against an independent Rust reference.
+
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

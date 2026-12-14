@@ -1,3 +1,6 @@
+//! Compiles the C checksum kernels and generates their lookup tables. See the
+//! crate documentation in `src/lib.rs` for why the kernels are written in C.
+
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
