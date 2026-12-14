@@ -10,7 +10,7 @@ version = "0.1.3"
 edition = "2021"
 license = "MIT"
 authors = ["Artem R <topmarnet@gmail.com>"]
-repository = ""
+repository = "https://github.com/ryzhov-artem/rpichecksum"
 
 # Release binaries ship to small devices (OpenWrt, Raspberry Pi): optimize the
 # whole program and keep the static binary small. The CLI never relies on

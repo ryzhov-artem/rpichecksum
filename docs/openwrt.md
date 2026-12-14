@@ -68,28 +68,30 @@ aarch64_crc_runtime: yes
 The locally tested host versions are:
 
 - Debian 13.6 (trixie), AArch64, Linux 6.18.34
-- Rust and Cargo 1.97.1 using rustup toolchain `stable`
+- Rust and Cargo 1.97.1
 - Rust target `aarch64-unknown-linux-musl`
 - GCC 14.2.0
 - Debian `musl`, `musl-dev`, and `musl-tools` 1.2.5-3.1~deb13u1
 - GNU binutils 2.44 and file 5.46
 
-The build script verifies Rust and Cargo 1.97.1 and does not change rustup's
-global default. Install the normal system prerequisites on Debian with:
+The workspace selects an exact Rust release through `rust-toolchain.toml`.
+The build script verifies both Rust and Cargo against that pin. From the
+repository root, install the normal build prerequisites on Debian with:
 
 ```sh
 sudo apt update
 sudo apt install --no-install-recommends musl-tools binutils file
-rustup target add --toolchain stable aarch64-unknown-linux-musl
+rustup toolchain install
+rustup target add aarch64-unknown-linux-musl
 cargo fetch --locked
 ```
 
 Verify them:
 
 ```sh
-rustc +stable --version --verbose
-cargo +stable --version --verbose
-rustup target list --installed --toolchain stable
+rustc --version --verbose
+cargo --version --verbose
+rustup target list --installed
 musl-gcc --version
 musl-gcc -dumpmachine
 readelf --version
@@ -103,6 +105,10 @@ signed Debian musl packages were extracted under
 relocated. This is a development-host workaround, not a repository dependency.
 
 ## Building the standalone artifact
+
+The build checks that the Cargo package version matches `PKG_VERSION` in the
+OpenWrt recipe. Run `scripts/check-release-version.sh` to check the versions
+directly after fetching the locked dependencies.
 
 The source mode is mandatory. To include current uncommitted development work,
 build the current worktree explicitly:

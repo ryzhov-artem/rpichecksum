@@ -5,8 +5,6 @@ target="aarch64-unknown-linux-musl"
 profile="cm4-aarch64-crc"
 package="rpichecksum-cli"
 binary_name="rpichecksum"
-expected_rust="1.97.1"
-expected_cargo="1.97.1"
 
 usage() {
     cat >&2 <<'EOF'
@@ -18,19 +16,19 @@ SOURCE (exactly one is required):
 
 Options:
   --musl-cc PATH       musl C compiler/linker (default: RPICHECKSUM_MUSL_CC or musl-gcc)
-  --toolchain NAME     rustup toolchain name (default: stable)
+  --toolchain NAME     rustup toolchain name (default: rust-toolchain.toml)
   --output-root DIR    artifact root (default: dist/openwrt)
   --target-dir DIR     Cargo build directory (default: target/openwrt/<source>)
 
-The selected Rust and Cargo must both be version 1.97.1. The build is locked,
-offline, statically linked, and requires the AArch64 ACLE CRC32C C backend.
+The selected Rust and Cargo must match the pinned channel. The build is
+locked, offline, static, and requires the AArch64 ACLE CRC32C C backend.
 EOF
 }
 
 mode=""
 git_ref=""
 musl_cc="${RPICHECKSUM_MUSL_CC:-}"
-rust_toolchain="${RPICHECKSUM_RUST_TOOLCHAIN:-stable}"
+rust_toolchain="${RPICHECKSUM_RUST_TOOLCHAIN:-}"
 output_root=""
 target_dir=""
 
@@ -99,11 +97,17 @@ else
     [[ -z "$(git -C "$source_root" status --porcelain=v1 --untracked-files=normal)" ]]
 fi
 
-source_id="${source_short}-${source_status}"
-build_stamp="$(date -u +%Y%m%dT%H%M%SZ)"
-artifact_dir="${output_root}/${target}/${profile}/${source_id}/${build_stamp}"
-mkdir -p "$artifact_dir"
-target_dir="$(mkdir -p "${target_dir:-${repo_root}/target/openwrt/${source_id}}" && cd "${target_dir:-${repo_root}/target/openwrt/${source_id}}" && pwd)"
+toolchain_file="${source_root}/rust-toolchain.toml"
+# Older revisions predate the workspace pin.
+if [[ ! -f "$toolchain_file" ]]; then
+    toolchain_file="${repo_root}/rust-toolchain.toml"
+fi
+expected_version="$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([0-9]+\.[0-9]+\.[0-9]+)"[[:space:]]*$/\1/p' "$toolchain_file")"
+if [[ ! "$expected_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "expected an exact Rust release in $toolchain_file" >&2
+    exit 1
+fi
+rust_toolchain="${rust_toolchain:-$expected_version}"
 
 if [[ -z "$musl_cc" ]]; then
     musl_cc="$(command -v musl-gcc || true)"
@@ -122,12 +126,12 @@ command -v rustc >/dev/null || { echo "rustc is required" >&2; exit 1; }
 
 rust_version="$(rustc "+${rust_toolchain}" --version | awk '{print $2}')"
 cargo_version="$(cargo "+${rust_toolchain}" --version | awk '{print $2}')"
-[[ "$rust_version" == "$expected_rust" ]] || {
-    echo "rustc ${expected_rust} required, found ${rust_version} in ${rust_toolchain}" >&2
+[[ "$rust_version" == "$expected_version" ]] || {
+    echo "rustc ${expected_version} required, found ${rust_version} in ${rust_toolchain}" >&2
     exit 1
 }
-[[ "$cargo_version" == "$expected_cargo" ]] || {
-    echo "cargo ${expected_cargo} required, found ${cargo_version} in ${rust_toolchain}" >&2
+[[ "$cargo_version" == "$expected_version" ]] || {
+    echo "cargo ${expected_version} required, found ${cargo_version} in ${rust_toolchain}" >&2
     exit 1
 }
 rustup target list --installed --toolchain "$rust_toolchain" | grep -Fxq "$target" || {
@@ -141,6 +145,13 @@ cc_machine="$("$musl_cc" -dumpmachine)"
     echo "musl compiler is not an AArch64 compiler: ${cc_machine}" >&2
     exit 1
 }
+RUSTUP_TOOLCHAIN="$rust_toolchain" "${script_dir}/check-release-version.sh" "$source_root"
+
+source_id="${source_short}-${source_status}"
+build_stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+artifact_dir="${output_root}/${target}/${profile}/${source_id}/${build_stamp}"
+mkdir -p "$artifact_dir"
+target_dir="$(mkdir -p "${target_dir:-${repo_root}/target/openwrt/${source_id}}" && cd "${target_dir:-${repo_root}/target/openwrt/${source_id}}" && pwd)"
 
 source_epoch="$(git -C "$source_root" show -s --format=%ct "$source_commit")"
 export SOURCE_DATE_EPOCH="$source_epoch"
