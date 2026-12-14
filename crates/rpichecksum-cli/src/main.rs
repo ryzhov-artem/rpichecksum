@@ -109,6 +109,7 @@ fn cmd_info() -> Result<(), CliError> {
 }
 
 fn cmd_crc32c(args: &[String]) -> Result<(), CliError> {
+    let args = without_end_of_options_marker(args);
     if args.is_empty() {
         return Err(CliError::usage("crc32c requires at least one file or -"));
     }
@@ -253,10 +254,18 @@ fn parse_manifest_verify_args(args: &[String]) -> Result<VerifyArgs, CliError> {
     let mut manifest = None;
     let mut root = None;
     let mut strict = false;
+    let mut options_ended = false;
     let mut index = 0;
 
     while index < args.len() {
         match args[index].as_str() {
+            // After `--`, every argument is the manifest path, even "--strict".
+            value if options_ended => {
+                if manifest.replace(value.to_owned()).is_some() {
+                    return Err(CliError::usage(MANIFEST_VERIFY_USAGE));
+                }
+            }
+            "--" => options_ended = true,
             "--strict" => strict = true,
             "--root" => {
                 index += 1;
@@ -1063,6 +1072,24 @@ fn json_escape(value: &str) -> String {
     }
 
     escaped
+}
+
+/// Removes the first `--`, the conventional end-of-options marker, so that
+/// later arguments are taken literally even if they look like options.
+/// `crc32c` takes no options, so the marker can appear anywhere, as with
+/// coreutils `*sum` tools.
+fn without_end_of_options_marker(args: &[String]) -> Vec<&String> {
+    let mut seen_marker = false;
+    args.iter()
+        .filter(|arg| {
+            if !seen_marker && arg.as_str() == "--" {
+                seen_marker = true;
+                false
+            } else {
+                true
+            }
+        })
+        .collect()
 }
 
 fn require_no_extra_args(args: &[String], command: &str) -> Result<(), CliError> {
@@ -1901,6 +1928,28 @@ mod tests {
             assert_eq!(parsed.manifest, "m.jsonl");
             assert_eq!(parsed.root.as_deref(), Some("/data"));
         }
+    }
+
+    #[test]
+    fn end_of_options_marker_makes_arguments_literal() {
+        let args: Vec<String> = ["--", "--strict"].iter().map(|a| (*a).to_owned()).collect();
+        let parsed = parse_manifest_verify_args(&args).unwrap();
+        assert_eq!(parsed.manifest, "--strict");
+        assert!(!parsed.strict);
+
+        let args: Vec<String> = ["--strict", "--", "--root"]
+            .iter()
+            .map(|a| (*a).to_owned())
+            .collect();
+        let parsed = parse_manifest_verify_args(&args).unwrap();
+        assert_eq!(parsed.manifest, "--root");
+        assert!(parsed.strict);
+
+        let args: Vec<String> = ["a", "--", "--", "b"]
+            .iter()
+            .map(|a| (*a).to_owned())
+            .collect();
+        assert_eq!(without_end_of_options_marker(&args), ["a", "--", "b"]);
     }
 
     #[test]
