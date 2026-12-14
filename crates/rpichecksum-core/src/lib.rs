@@ -103,6 +103,9 @@ pub fn crc32c_scalar_reference(bytes: &[u8]) -> u32 {
 }
 
 pub fn crc32c_scalar_reference_with_seed(seed: u32, bytes: &[u8]) -> u32 {
+    // SAFETY: the pointer and length come from a valid slice that outlives
+    // the call, and the C function only reads `len` bytes from it. The
+    // scalar kernel uses no optional CPU instructions.
     unsafe { rpichecksum_crc32c_scalar(seed, bytes.as_ptr(), bytes.len()) }
 }
 
@@ -154,6 +157,9 @@ pub fn environment_override() -> &'static str {
 
 #[cfg(rpichecksum_aarch64_crc_c)]
 fn crc32c_aarch64_with_seed(seed: u32, bytes: &[u8]) -> u32 {
+    // SAFETY: the pointer and length come from a valid slice, and callers
+    // reach this only after aarch64_crc_runtime_available() confirmed the CRC
+    // extension that the kernel's instructions require.
     unsafe { rpichecksum_crc32c_aarch64(seed, bytes.as_ptr(), bytes.len()) }
 }
 
