@@ -1080,7 +1080,15 @@ impl<'a> JsonParser<'a> {
             self.offset += 1;
         }
 
-        Ok(&self.input[start..self.offset])
+        let number = &self.input[start..self.offset];
+        // JSON forbids leading zeros: "0" is valid, "007" is not.
+        if number.len() > 1 && number.starts_with('0') {
+            return Err(CliError::manifest_parse(
+                "JSON numbers must not have leading zeros",
+            ));
+        }
+
+        Ok(number)
     }
 
     fn skip_whitespace(&mut self) {
@@ -1134,6 +1142,21 @@ mod tests {
             object.required_string("value").unwrap(),
             "quote\" slash\\ newline\n"
         );
+    }
+
+    #[test]
+    fn json_numbers_reject_leading_zeros() {
+        for size in ["0", "7", "10", "18446744073709551615"] {
+            let line = format!("{{\"path\":\"x\",\"size\":{size},\"crc32c\":\"00000000\"}}");
+            assert_eq!(parse_manifest_entry(&line).unwrap().size.to_string(), size);
+        }
+
+        for size in ["00", "007"] {
+            let line = format!("{{\"path\":\"x\",\"size\":{size},\"crc32c\":\"00000000\"}}");
+            let error = parse_manifest_entry(&line).unwrap_err();
+            assert_eq!(error.exit_code, 2, "size={size}");
+            assert!(error.message.contains("leading zeros"), "size={size}");
+        }
     }
 
     #[test]
