@@ -319,9 +319,12 @@ fn checksum_reader<R: Read>(mut reader: R) -> Result<u32, CliError> {
     let mut buffer = vec![0; BUFFER_SIZE];
 
     loop {
-        let read = reader
-            .read(&mut buffer)
-            .map_err(|source| CliError::runtime(format!("read failed: {source}")))?;
+        let read = match reader.read(&mut buffer) {
+            Ok(read) => read,
+            // A signal arriving mid-read is not a failure; retry the read.
+            Err(source) if source.kind() == ErrorKind::Interrupted => continue,
+            Err(source) => return Err(CliError::runtime(format!("read failed: {source}"))),
+        };
         if read == 0 {
             return Ok(checksum);
         }
@@ -1068,6 +1071,7 @@ impl<'a> JsonParser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
@@ -1207,6 +1211,37 @@ mod tests {
         assert_eq!(args.size, 1024);
         assert_eq!(args.iterations, 10);
         assert!(args.compare);
+    }
+
+    #[test]
+    fn checksum_reader_retries_interrupted_reads() {
+        struct InterruptingReader {
+            data: Cursor<Vec<u8>>,
+            interrupt_next: bool,
+        }
+
+        impl Read for InterruptingReader {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                self.interrupt_next = !self.interrupt_next;
+                if self.interrupt_next {
+                    return Err(io::Error::from(ErrorKind::Interrupted));
+                }
+                // Return short reads so the interruption recurs between chunks.
+                let limit = buffer.len().min(7);
+                self.data.read(&mut buffer[..limit])
+            }
+        }
+
+        let data = deterministic_buffer(100).unwrap();
+        let reader = InterruptingReader {
+            data: Cursor::new(data.clone()),
+            interrupt_next: false,
+        };
+
+        assert_eq!(
+            checksum_reader(reader).unwrap(),
+            rpichecksum_core::crc32c(&data)
+        );
     }
 
     #[test]
