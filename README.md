@@ -142,7 +142,8 @@ rpichecksum manifest create ./data --output ./data.rpichecksum.jsonl
 instead of writing `./data/manifest.jsonl`.
 
 Manifest paths must be valid UTF-8 in v0.1.x. Non-UTF-8 filesystem names are
-reported as errors during manifest creation. This keeps the JSON Lines format
+reported as errors during manifest creation, and command-line arguments that
+are not valid UTF-8 are rejected with exit status 2. This keeps the JSON Lines format
 simple and portable while the package is still young.
 
 Verification exits with:

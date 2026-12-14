@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::env;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::hint::black_box;
 use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Read, Write};
@@ -58,7 +59,7 @@ fn report_error(error: &CliError) {
 }
 
 fn run() -> Result<(), CliError> {
-    let mut args = env::args().skip(1);
+    let mut args = utf8_args(env::args_os().skip(1))?.into_iter();
     let Some(command) = args.next() else {
         return Err(CliError::usage("missing command"));
     };
@@ -1092,6 +1093,26 @@ fn without_end_of_options_marker(args: &[String]) -> Vec<&String> {
         .collect()
 }
 
+/// Converts command-line arguments to UTF-8 strings.
+///
+/// `env::args` panics on an argument that is not valid UTF-8, such as a file
+/// name in a legacy encoding. Report it as invalid input instead; v0.1 keeps
+/// paths UTF-8 only, matching the manifest format.
+fn utf8_args(args: impl IntoIterator<Item = OsString>) -> Result<Vec<String>, CliError> {
+    args.into_iter()
+        .enumerate()
+        .map(|(index, arg)| {
+            arg.into_string().map_err(|arg| {
+                CliError::invalid_input(format!(
+                    "argument {} is not valid UTF-8: {:?}",
+                    index + 1,
+                    arg.to_string_lossy()
+                ))
+            })
+        })
+        .collect()
+}
+
 fn require_no_extra_args(args: &[String], command: &str) -> Result<(), CliError> {
     if args.is_empty() {
         Ok(())
@@ -1686,6 +1707,31 @@ mod tests {
         assert_eq!(
             format_status_line("FAILED", "plain", Some("bad\nreason")),
             "\\FAILED  plain  bad\\nreason"
+        );
+    }
+
+    #[test]
+    fn utf8_args_pass_valid_arguments_through() {
+        let args = utf8_args(["crc32c", "café.txt"].map(OsString::from)).unwrap();
+        assert_eq!(args, ["crc32c", "café.txt"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn utf8_args_reject_invalid_arguments() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let args = [
+            OsString::from("crc32c"),
+            OsString::from_vec(b"bad\xffname".to_vec()),
+        ];
+        let error = utf8_args(args).unwrap_err();
+
+        assert_eq!(error.exit_code, 2);
+        assert!(!error.show_usage);
+        assert_eq!(
+            error.message,
+            "argument 2 is not valid UTF-8: \"bad\u{fffd}name\""
         );
     }
 

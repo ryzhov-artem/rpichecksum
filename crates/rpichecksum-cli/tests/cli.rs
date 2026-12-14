@@ -182,6 +182,25 @@ fn file_names_with_newlines_stay_on_one_line() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn non_utf8_arguments_are_rejected_without_panicking() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let output = rpichecksum()
+        .arg("crc32c")
+        .arg(OsStr::from_bytes(b"bad\xffname"))
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stdout(&output).is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("argument 2 is not valid UTF-8"), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+}
+
 #[test]
 fn usage_errors_print_the_synopsis_on_stderr() {
     let output = run(&["no-such-command"]);
