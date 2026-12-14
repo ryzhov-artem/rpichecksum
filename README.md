@@ -98,6 +98,9 @@ Run a benchmark:
 rpichecksum bench --size 1048576 --iterations 1024
 ```
 
+Each benchmark times five runs by default (`--runs N` to change) and reports
+the median throughput with the slowest and fastest run.
+
 Compare detected hardware dispatch against the scalar implementation on the
 same machine:
 

@@ -3,10 +3,11 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File};
+use std::hint::black_box;
 use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rpichecksum_core::{
     aarch64_crc_detected, aarch64_pmull_detected, backend, crc32c_with_seed,
@@ -16,6 +17,7 @@ use rpichecksum_core::{
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const BUFFER_SIZE: usize = 1024 * 1024;
+const DEFAULT_BENCH_RUNS: usize = 5;
 const MANIFEST_FORMAT: &str = "rpichecksum-manifest-v1";
 const MANIFEST_ALGORITHM: &str = "crc32c";
 /// Exit status of a process terminated by SIGPIPE (128 + 13), used when stdout
@@ -321,8 +323,8 @@ fn cmd_bench(args: &[String]) -> Result<(), CliError> {
     let bench = parse_bench_args(args)?;
     let buffer = deterministic_buffer(bench.size)?;
     if bench.compare {
-        let auto = run_bench_case("auto", detected_backend(), &buffer, bench.iterations);
-        let scalar = run_bench_case("scalar", Crc32cBackend::Scalar, &buffer, bench.iterations);
+        let auto = run_bench_case("auto", detected_backend(), &buffer, &bench);
+        let scalar = run_bench_case("scalar", Crc32cBackend::Scalar, &buffer, &bench);
 
         print_bench_result(&auto)?;
         outln!();
@@ -335,7 +337,7 @@ fn cmd_bench(args: &[String]) -> Result<(), CliError> {
             );
         }
     } else {
-        let result = run_bench_case("configured", backend(), &buffer, bench.iterations);
+        let result = run_bench_case("configured", backend(), &buffer, &bench);
         print_bench_result(&result)?;
     }
 
@@ -345,6 +347,7 @@ fn cmd_bench(args: &[String]) -> Result<(), CliError> {
 fn parse_bench_args(args: &[String]) -> Result<BenchArgs, CliError> {
     let mut size = None;
     let mut iterations = None;
+    let mut runs = DEFAULT_BENCH_RUNS;
     let mut compare = false;
     let mut index = 0;
 
@@ -367,6 +370,16 @@ fn parse_bench_args(args: &[String]) -> Result<BenchArgs, CliError> {
                 };
                 iterations = Some(parse_u64(value, "iterations")?);
             }
+            "--runs" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    return Err(CliError::usage("bench --runs requires a value"));
+                };
+                runs = parse_usize(value, "runs")?;
+                if runs == 0 {
+                    return Err(CliError::usage("runs must be at least 1"));
+                }
+            }
             other => return Err(CliError::usage(format!("unknown bench argument: {other}"))),
         }
 
@@ -376,39 +389,69 @@ fn parse_bench_args(args: &[String]) -> Result<BenchArgs, CliError> {
     Ok(BenchArgs {
         size: size.ok_or_else(|| CliError::usage("bench requires --size BYTES"))?,
         iterations: iterations.ok_or_else(|| CliError::usage("bench requires --iterations N"))?,
+        runs,
         compare,
     })
 }
 
+/// Times `bench.runs` independent runs of `bench.iterations` checksums and
+/// reports the median, which is robust to scheduler noise and frequency
+/// ramp-up, along with the fastest and slowest run.
 fn run_bench_case(
     label: &'static str,
     backend: Crc32cBackend,
     buffer: &[u8],
-    iterations: u64,
+    bench: &BenchArgs,
 ) -> BenchResult {
-    let started = Instant::now();
+    let mut elapsed_runs = Vec::with_capacity(bench.runs);
     let mut checksum = 0;
 
-    for _ in 0..iterations {
-        checksum = crc32c_with_seed_and_backend(checksum, buffer, backend);
+    for _ in 0..bench.runs {
+        let started = Instant::now();
+        checksum = 0;
+        for _ in 0..bench.iterations {
+            // black_box keeps the compiler from specializing on the constant
+            // buffer and backend or from hoisting work out of the loop.
+            checksum =
+                crc32c_with_seed_and_backend(checksum, black_box(buffer), black_box(backend));
+        }
+        checksum = black_box(checksum);
+        elapsed_runs.push(started.elapsed());
     }
 
-    let elapsed = started.elapsed();
-    let bytes_processed = buffer.len() as f64 * iterations as f64;
-    let throughput_mib_s = if elapsed.as_secs_f64() > 0.0 {
-        bytes_processed / (1024.0 * 1024.0) / elapsed.as_secs_f64()
-    } else {
-        0.0
+    elapsed_runs.sort_unstable();
+    let median = median_duration(&elapsed_runs);
+    let bytes_processed = buffer.len() as f64 * bench.iterations as f64;
+    let throughput = |elapsed: Duration| {
+        if elapsed.as_secs_f64() > 0.0 {
+            bytes_processed / (1024.0 * 1024.0) / elapsed.as_secs_f64()
+        } else {
+            0.0
+        }
     };
 
     BenchResult {
         label,
         backend,
         size: buffer.len(),
-        iterations,
+        iterations: bench.iterations,
+        runs: bench.runs,
         checksum,
-        elapsed_ms: elapsed.as_secs_f64() * 1000.0,
-        throughput_mib_s,
+        elapsed_ms: median.as_secs_f64() * 1000.0,
+        throughput_mib_s: throughput(median),
+        throughput_mib_s_min: throughput(elapsed_runs[elapsed_runs.len() - 1]),
+        throughput_mib_s_max: throughput(elapsed_runs[0]),
+    }
+}
+
+/// Median of sorted, non-empty durations; the mean of the middle two when
+/// the count is even.
+fn median_duration(sorted: &[Duration]) -> Duration {
+    let middle = sorted.len() / 2;
+    if sorted.len().is_multiple_of(2) {
+        (sorted[middle - 1] + sorted[middle]) / 2
+    } else {
+        sorted[middle]
     }
 }
 
@@ -418,9 +461,12 @@ fn print_bench_result(result: &BenchResult) -> Result<(), CliError> {
     outln!("backend_name: {}", result.backend.as_str());
     outln!("size: {}", result.size);
     outln!("iterations: {}", result.iterations);
+    outln!("runs: {}", result.runs);
     outln!("checksum: {:08x}", result.checksum);
     outln!("elapsed_ms: {:.3}", result.elapsed_ms);
     outln!("throughput_mib_s: {:.3}", result.throughput_mib_s);
+    outln!("throughput_mib_s_min: {:.3}", result.throughput_mib_s_min);
+    outln!("throughput_mib_s_max: {:.3}", result.throughput_mib_s_max);
     Ok(())
 }
 
@@ -1036,7 +1082,7 @@ fn print_usage() -> Result<(), CliError> {
     outln!("  rpichecksum crc32c -");
     outln!("  rpichecksum manifest create PATH --output FILE");
     outln!("  rpichecksum manifest verify FILE [--root DIR] [--strict]");
-    outln!("  rpichecksum bench --size BYTES --iterations N [--compare]");
+    outln!("  rpichecksum bench --size BYTES --iterations N [--runs N] [--compare]");
     Ok(())
 }
 
@@ -1139,6 +1185,7 @@ struct VerifyArgs {
 struct BenchArgs {
     size: usize,
     iterations: u64,
+    runs: usize,
     compare: bool,
 }
 
@@ -1148,9 +1195,14 @@ struct BenchResult {
     backend: Crc32cBackend,
     size: usize,
     iterations: u64,
+    runs: usize,
     checksum: u32,
+    /// Median over all runs.
     elapsed_ms: f64,
+    /// Median over all runs.
     throughput_mib_s: f64,
+    throughput_mib_s_min: f64,
+    throughput_mib_s_max: f64,
 }
 
 #[derive(Debug)]
@@ -1585,7 +1637,44 @@ mod tests {
         .unwrap();
         assert_eq!(args.size, 1024);
         assert_eq!(args.iterations, 10);
+        assert_eq!(args.runs, DEFAULT_BENCH_RUNS);
         assert!(args.compare);
+    }
+
+    #[test]
+    fn bench_parser_accepts_runs_and_rejects_zero() {
+        let args = |runs: &str| {
+            ["--size", "1", "--iterations", "1", "--runs", runs]
+                .iter()
+                .map(|arg| (*arg).to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(parse_bench_args(&args("3")).unwrap().runs, 3);
+        assert_eq!(parse_bench_args(&args("0")).unwrap_err().exit_code, 2);
+    }
+
+    #[test]
+    fn median_duration_handles_odd_and_even_counts() {
+        let ms = Duration::from_millis;
+        assert_eq!(median_duration(&[ms(5)]), ms(5));
+        assert_eq!(median_duration(&[ms(1), ms(2), ms(9)]), ms(2));
+        assert_eq!(median_duration(&[ms(1), ms(3), ms(5), ms(9)]), ms(4));
+    }
+
+    #[test]
+    fn bench_checksum_is_identical_across_runs() {
+        let buffer = deterministic_buffer(4096).unwrap();
+        let bench = |runs| BenchArgs {
+            size: buffer.len(),
+            iterations: 3,
+            runs,
+            compare: false,
+        };
+        let one = run_bench_case("test", Crc32cBackend::Scalar, &buffer, &bench(1));
+        let many = run_bench_case("test", Crc32cBackend::Scalar, &buffer, &bench(4));
+        assert_eq!(one.checksum, many.checksum);
+        assert!(many.throughput_mib_s_min <= many.throughput_mib_s);
+        assert!(many.throughput_mib_s <= many.throughput_mib_s_max);
     }
 
     #[test]
