@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File};
@@ -170,15 +171,18 @@ fn cmd_manifest_verify(args: &[String]) -> Result<(), CliError> {
         match verify_manifest_entry(&manifest.root, entry) {
             VerifyResult::Ok => {
                 ok += 1;
-                outln!("OK      {}", entry.path);
+                outln!("{}", format_status_line("OK", &entry.path, None));
             }
             VerifyResult::Missing => {
                 missing += 1;
-                outln!("MISSING {}", entry.path);
+                outln!("{}", format_status_line("MISSING", &entry.path, None));
             }
             VerifyResult::Failed(reason) => {
                 failed += 1;
-                outln!("FAILED  {}  {reason}", entry.path);
+                outln!(
+                    "{}",
+                    format_status_line("FAILED", &entry.path, Some(&reason))
+                );
             }
         }
     }
@@ -187,7 +191,7 @@ fn cmd_manifest_verify(args: &[String]) -> Result<(), CliError> {
     if verify.strict {
         for path in find_extra_files(&manifest.root, &manifest.entries)? {
             extra += 1;
-            outln!("EXTRA   {path}");
+            outln!("{}", format_status_line("EXTRA", &path, None));
         }
     }
 
@@ -459,21 +463,50 @@ fn checksum_reader_with_size<R: Read>(mut reader: R) -> Result<(u32, u64), CliEr
 /// names containing a backslash, newline, or carriage return are escaped and
 /// the line is prefixed with `\`, so every result occupies exactly one line.
 fn format_checksum_line(checksum: u32, name: &str) -> String {
-    if !name.contains(['\\', '\n', '\r']) {
-        return format!("{checksum:08x}  {name}");
-    }
+    let (prefix, [name]) = escape_output_fields([name]);
+    format!("{prefix}{checksum:08x}  {name}")
+}
 
-    let mut escaped = String::with_capacity(name.len() + 2);
-    for character in name.chars() {
-        match character {
-            '\\' => escaped.push_str("\\\\"),
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            character => escaped.push(character),
+/// Formats one `manifest verify` result line, such as `OK      path` or
+/// `FAILED  path  reason`, escaped like [`format_checksum_line`]. The reason
+/// is escaped too because it can embed the path.
+fn format_status_line(status: &str, path: &str, reason: Option<&str>) -> String {
+    match reason {
+        None => {
+            let (prefix, [path]) = escape_output_fields([path]);
+            format!("{prefix}{status:<7} {path}")
+        }
+        Some(reason) => {
+            let (prefix, [path, reason]) = escape_output_fields([path, reason]);
+            format!("{prefix}{status:<7} {path}  {reason}")
         }
     }
+}
 
-    format!("\\{checksum:08x}  {escaped}")
+/// Escapes backslash, newline, and carriage return in every field when any
+/// field needs it, returning the `\` line prefix that marks an escaped line.
+fn escape_output_fields<const N: usize>(fields: [&str; N]) -> (&'static str, [Cow<'_, str>; N]) {
+    if !fields
+        .iter()
+        .any(|field| field.contains(['\\', '\n', '\r']))
+    {
+        return ("", fields.map(Cow::Borrowed));
+    }
+
+    let escaped = fields.map(|field| {
+        let mut escaped = String::with_capacity(field.len() + 2);
+        for character in field.chars() {
+            match character {
+                '\\' => escaped.push_str("\\\\"),
+                '\n' => escaped.push_str("\\n"),
+                '\r' => escaped.push_str("\\r"),
+                character => escaped.push(character),
+            }
+        }
+        Cow::Owned(escaped)
+    });
+
+    ("\\", escaped)
 }
 
 fn collect_manifest_entries(root: &Path) -> Result<Vec<ManifestEntry>, CliError> {
@@ -1438,6 +1471,31 @@ mod tests {
         let error = CliError::stdout(io::Error::from(ErrorKind::StorageFull));
         assert_eq!(error.exit_code, 1);
         assert!(error.message.starts_with("write to stdout failed:"));
+    }
+
+    #[test]
+    fn status_lines_keep_the_column_layout() {
+        assert_eq!(format_status_line("OK", "a/b", None), "OK      a/b");
+        assert_eq!(format_status_line("MISSING", "a/b", None), "MISSING a/b");
+        assert_eq!(format_status_line("EXTRA", "a/b", None), "EXTRA   a/b");
+        assert_eq!(
+            format_status_line("FAILED", "a/b", Some("is a symlink")),
+            "FAILED  a/b  is a symlink"
+        );
+    }
+
+    #[test]
+    fn status_lines_escape_path_and_reason() {
+        assert_eq!(format_status_line("OK", "n\nl", None), "\\OK      n\\nl");
+        // A reason that embeds the path must not break the line either.
+        assert_eq!(
+            format_status_line("FAILED", "a\\b", Some("/r/a\\b: denied\r")),
+            "\\FAILED  a\\\\b  /r/a\\\\b: denied\\r"
+        );
+        assert_eq!(
+            format_status_line("FAILED", "plain", Some("bad\nreason")),
+            "\\FAILED  plain  bad\\nreason"
+        );
     }
 
     #[test]
