@@ -84,7 +84,7 @@ fn cmd_crc32c(args: &[String]) -> Result<(), CliError> {
 
     for arg in args {
         let checksum = if arg == "-" {
-            checksum_reader(io::stdin().lock())?
+            checksum_reader(io::stdin().lock()).map_err(|error| error.with_context("stdin"))?
         } else {
             checksum_file(Path::new(arg))?
         };
@@ -311,7 +311,7 @@ fn parse_u64(value: &str, label: &str) -> Result<u64, CliError> {
 fn checksum_file(path: &Path) -> Result<u32, CliError> {
     let file = File::open(path)
         .map_err(|source| CliError::runtime(format!("{}: {source}", path.display())))?;
-    checksum_reader(BufReader::new(file))
+    checksum_reader(BufReader::new(file)).map_err(|error| error.with_context(path.display()))
 }
 
 fn checksum_reader<R: Read>(mut reader: R) -> Result<u32, CliError> {
@@ -605,8 +605,9 @@ fn verify_manifest_entry(root: &Path, entry: &ManifestEntry) -> VerifyResult {
         ));
     }
 
-    let Ok(checksum) = checksum_file(path) else {
-        return VerifyResult::Failed("could not read file".to_owned());
+    let checksum = match checksum_file(path) {
+        Ok(checksum) => checksum,
+        Err(error) => return VerifyResult::Failed(error.message),
     };
 
     if checksum != entry.crc32c {
@@ -807,6 +808,12 @@ impl CliError {
         } else {
             Self::runtime(format!("write to stdout failed: {error}"))
         }
+    }
+
+    /// Prefixes the message with what failed, such as a path, keeping the code.
+    fn with_context(mut self, context: impl std::fmt::Display) -> Self {
+        self.message = format!("{context}: {}", self.message);
+        self
     }
 
     fn quiet(exit_code: i32) -> Self {
@@ -1242,6 +1249,53 @@ mod tests {
             checksum_reader(reader).unwrap(),
             rpichecksum_core::crc32c(&data)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_errors_name_the_file_and_cause() {
+        let fixture = TestFixture::new("read-error-context");
+        // Opening a directory succeeds on Unix, but reading it fails (EISDIR).
+        let error = checksum_file(&fixture.path).unwrap_err();
+
+        assert_eq!(error.exit_code, 1);
+        assert!(
+            error
+                .message
+                .starts_with(&format!("{}: read failed:", fixture.path.display())),
+            "message={}",
+            error.message
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_verify_reports_the_read_failure_reason() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = TestFixture::new("verify-read-error");
+        let root = fixture.path.join("data");
+        fs::create_dir(&root).unwrap();
+        let file = root.join("item.txt");
+        fs::write(&file, b"stable").unwrap();
+        let manifest_path = fixture.path.join("manifest.jsonl");
+        create_manifest_for_test(&root, &manifest_path);
+        let manifest = read_manifest(&manifest_path).unwrap();
+
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+        if File::open(&file).is_ok() {
+            // Running as root: permissions do not restrict reads.
+            return;
+        }
+
+        let result = verify_manifest_entry(&manifest.root, &manifest.entries[0]);
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        match result {
+            VerifyResult::Failed(reason) => {
+                assert!(reason.contains("Permission denied"), "reason={reason}");
+            }
+            other => panic!("expected failure, got {other:?}"),
+        }
     }
 
     #[test]
