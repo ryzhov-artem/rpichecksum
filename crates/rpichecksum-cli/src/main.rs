@@ -1058,7 +1058,31 @@ impl<'a> JsonParser<'a> {
         }
     }
 
+    /// Decodes the `XXXX` after `\u`, combining a UTF-16 surrogate pair
+    /// (`\uD83D\uDE00`) into one scalar value as other JSON encoders emit.
     fn parse_unicode_escape(&mut self) -> Result<char, CliError> {
+        let first = self.parse_hex4()?;
+        let value = match first {
+            0xd800..=0xdbff => {
+                if !(self.consume_byte(b'\\') && self.consume_byte(b'u')) {
+                    return Err(CliError::manifest_parse("unpaired UTF-16 surrogate"));
+                }
+                let second = self.parse_hex4()?;
+                if !(0xdc00..=0xdfff).contains(&second) {
+                    return Err(CliError::manifest_parse("unpaired UTF-16 surrogate"));
+                }
+                0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00)
+            }
+            0xdc00..=0xdfff => {
+                return Err(CliError::manifest_parse("unpaired UTF-16 surrogate"));
+            }
+            value => value,
+        };
+
+        char::from_u32(value).ok_or_else(|| CliError::manifest_parse("invalid unicode scalar"))
+    }
+
+    fn parse_hex4(&mut self) -> Result<u32, CliError> {
         let mut value = 0u32;
 
         for _ in 0..4 {
@@ -1071,7 +1095,7 @@ impl<'a> JsonParser<'a> {
             value = (value << 4) | digit;
         }
 
-        char::from_u32(value).ok_or_else(|| CliError::manifest_parse("invalid unicode scalar"))
+        Ok(value)
     }
 
     fn parse_number(&mut self) -> Result<&'a str, CliError> {
@@ -1156,6 +1180,22 @@ mod tests {
             let error = parse_manifest_entry(&line).unwrap_err();
             assert_eq!(error.exit_code, 2, "size={size}");
             assert!(error.message.contains("leading zeros"), "size={size}");
+        }
+    }
+
+    #[test]
+    fn json_strings_decode_surrogate_pairs() {
+        let object = JsonObject::parse(r#"{"value":"\uD83D\ude00 \u00e9"}"#).unwrap();
+        assert_eq!(object.required_string("value").unwrap(), "\u{1f600} \u{e9}");
+    }
+
+    #[test]
+    fn json_strings_reject_unpaired_surrogates() {
+        for value in [r"\uD83D", r"\uD83Dx", r"\uD83D\u0041", r"\uDE00"] {
+            let line = format!(r#"{{"value":"{value}"}}"#);
+            let error = JsonObject::parse(&line).unwrap_err();
+            assert_eq!(error.exit_code, 2, "value={value}");
+            assert!(error.message.contains("surrogate"), "value={value}");
         }
     }
 
