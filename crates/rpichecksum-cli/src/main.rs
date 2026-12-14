@@ -478,20 +478,48 @@ fn ensure_manifest_output_outside_root(root: &Path, output: &Path) -> Result<(),
     Ok(())
 }
 
+/// Writes the manifest to a temporary file beside `output`, syncs it, and
+/// renames it into place, so a crash or full disk never leaves a truncated
+/// manifest at `output` (an existing manifest stays intact until replaced).
 fn write_manifest(root: &Path, entries: &[ManifestEntry], output: &Path) -> Result<(), CliError> {
-    let file = File::create(output)
-        .map_err(|source| CliError::runtime(format!("{}: {source}", output.display())))?;
-    let mut writer = BufWriter::new(file);
     let root = path_to_manifest_string(root)?;
+    let file_name = output
+        .file_name()
+        .ok_or_else(|| CliError::runtime("manifest output path must name a file"))?;
+    let directory = output.parent().unwrap_or_else(|| Path::new("."));
+    let mut temporary_name = std::ffi::OsString::from(".");
+    temporary_name.push(file_name);
+    temporary_name.push(format!(".tmp-{}", process::id()));
+    let temporary = directory.join(temporary_name);
+
+    // create_new refuses to follow or reuse an existing path at `temporary`.
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(|source| CliError::runtime(format!("{}: {source}", temporary.display())))?;
+
+    let result = write_manifest_contents(file, &root, entries)
+        .and_then(|()| fs::rename(&temporary, output))
+        .and_then(|()| sync_directory(directory));
+    if let Err(source) = result {
+        let _ = fs::remove_file(&temporary);
+        return Err(CliError::runtime(format!("{}: {source}", output.display())));
+    }
+
+    Ok(())
+}
+
+fn write_manifest_contents(file: File, root: &str, entries: &[ManifestEntry]) -> io::Result<()> {
+    let mut writer = BufWriter::new(file);
 
     writeln!(
         writer,
         "{{\"format\":\"{}\",\"algorithm\":\"{}\",\"root\":\"{}\"}}",
         json_escape(MANIFEST_FORMAT),
         json_escape(MANIFEST_ALGORITHM),
-        json_escape(&root)
-    )
-    .map_err(|source| CliError::runtime(format!("{}: {source}", output.display())))?;
+        json_escape(root)
+    )?;
 
     for entry in entries {
         writeln!(
@@ -500,13 +528,23 @@ fn write_manifest(root: &Path, entries: &[ManifestEntry], output: &Path) -> Resu
             json_escape(&entry.path),
             entry.size,
             entry.crc32c
-        )
-        .map_err(|source| CliError::runtime(format!("{}: {source}", output.display())))?;
+        )?;
     }
 
-    writer
-        .flush()
-        .map_err(|source| CliError::runtime(format!("{}: {source}", output.display())))
+    let file = writer
+        .into_inner()
+        .map_err(io::IntoInnerError::into_error)?;
+    file.sync_all()
+}
+
+/// Persists a rename by syncing its directory; a no-op off Unix, where
+/// directories cannot be opened as files.
+fn sync_directory(directory: &Path) -> io::Result<()> {
+    if cfg!(unix) {
+        File::open(directory)?.sync_all()
+    } else {
+        Ok(())
+    }
 }
 
 fn read_manifest(path: &Path) -> Result<Manifest, CliError> {
@@ -1463,6 +1501,27 @@ mod tests {
             .collect();
         // Byte order: 'B' < 'a', and '-' (0x2d) < '/' (0x2f).
         assert_eq!(paths, ["B", "a-b", "a/b"]);
+    }
+
+    #[test]
+    fn manifest_create_replaces_output_without_leaving_temporary_files() {
+        let fixture = TestFixture::new("atomic-output");
+        let root = fixture.path.join("data");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("item.txt"), b"stable").unwrap();
+        let output_dir = fixture.path.join("out");
+        fs::create_dir(&output_dir).unwrap();
+        let manifest = output_dir.join("manifest.jsonl");
+        fs::write(&manifest, b"stale contents").unwrap();
+
+        create_manifest_for_test(&root, &manifest);
+
+        assert_eq!(read_manifest(&manifest).unwrap().entries.len(), 1);
+        let names: Vec<_> = fs::read_dir(&output_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["manifest.jsonl"]);
     }
 
     #[test]
