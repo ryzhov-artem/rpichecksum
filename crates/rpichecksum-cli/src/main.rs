@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Read, Write};
@@ -464,6 +465,7 @@ fn read_manifest(path: &Path) -> Result<Manifest, CliError> {
         .map_err(|source| CliError::manifest_parse(format!("{}: {source}", path.display())))?;
     let header = parse_manifest_header(&header)?;
     let mut entries = Vec::new();
+    let mut seen_paths = HashSet::new();
 
     for (index, line) in lines.enumerate() {
         let line_number = index + 2;
@@ -477,10 +479,20 @@ fn read_manifest(path: &Path) -> Result<Manifest, CliError> {
             )));
         }
 
-        entries.push(parse_manifest_entry(&line).map_err(|mut error| {
+        let entry = parse_manifest_entry(&line).map_err(|mut error| {
             error.message = format!("{}:{line_number}: {}", path.display(), error.message);
             error
-        })?);
+        })?;
+        // Compare normalized components so that spellings such as "a//b" and
+        // "a/b" cannot list the same file twice.
+        if !seen_paths.insert(normalized_manifest_path(&entry.path)) {
+            return Err(CliError::manifest_parse(format!(
+                "{}:{line_number}: duplicate manifest path: {}",
+                path.display(),
+                entry.path
+            )));
+        }
+        entries.push(entry);
     }
 
     Ok(Manifest {
@@ -599,6 +611,10 @@ fn validate_manifest_relative_path(path: &str) -> Result<(), CliError> {
 
 /// Parses a manifest checksum. Hex digits are accepted in either case so that
 /// manifests edited or produced by other tools compare by value, not spelling.
+fn normalized_manifest_path(path: &str) -> PathBuf {
+    Path::new(path).components().collect()
+}
+
 fn parse_crc32c_hex(value: &str) -> Result<u32, CliError> {
     if value.len() == 8 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         u32::from_str_radix(value, 16).map_err(|_| {
@@ -829,6 +845,11 @@ impl<'a> JsonParser<'a> {
             }
 
             let key = self.parse_string()?;
+            if entries.iter().any(|(existing, _)| *existing == key) {
+                return Err(CliError::manifest_parse(format!(
+                    "duplicate JSON key: {key}"
+                )));
+            }
             self.skip_whitespace();
             self.expect_byte(b':')?;
             self.skip_whitespace();
@@ -1017,6 +1038,42 @@ mod tests {
         fs::write(&manifest, contents.replace("e3069283", "E3069283")).unwrap();
 
         cmd_manifest_verify(&[manifest.display().to_string()]).unwrap();
+    }
+
+    #[test]
+    fn json_object_rejects_duplicate_keys() {
+        let error = parse_manifest_entry(
+            "{\"path\":\"a\",\"path\":\"b\",\"size\":1,\"crc32c\":\"00000000\"}",
+        )
+        .unwrap_err();
+        assert_eq!(error.exit_code, 2);
+        assert!(error.message.contains("duplicate JSON key: path"));
+    }
+
+    #[test]
+    fn manifest_rejects_duplicate_paths() {
+        let fixture = TestFixture::new("duplicate-paths");
+        let manifest = fixture.path.join("manifest.jsonl");
+
+        for duplicate in ["a/b", "a//b", "a/b/"] {
+            fs::write(
+                &manifest,
+                format!(
+                    "{{\"format\":\"{MANIFEST_FORMAT}\",\"algorithm\":\"{MANIFEST_ALGORITHM}\",\"root\":\"/\"}}\n\
+                     {{\"path\":\"a/b\",\"size\":1,\"crc32c\":\"00000000\"}}\n\
+                     {{\"path\":\"{duplicate}\",\"size\":1,\"crc32c\":\"00000000\"}}\n"
+                ),
+            )
+            .unwrap();
+
+            let error = read_manifest(&manifest).unwrap_err();
+            assert_eq!(error.exit_code, 2, "duplicate={duplicate:?}");
+            assert!(
+                error.message.contains(":3: duplicate manifest path"),
+                "duplicate={duplicate:?} message={}",
+                error.message
+            );
+        }
     }
 
     #[test]
