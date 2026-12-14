@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File};
@@ -456,23 +457,38 @@ fn checksum_file(path: &Path) -> Result<u32, CliError> {
 /// callers compare sizes against the data actually read rather than metadata
 /// taken at a different moment.
 fn checksum_file_with_size(path: &Path) -> Result<(u32, u64), CliError> {
+    // No BufReader: reads already go straight into a 1 MiB buffer.
     let file = File::open(path)
         .map_err(|source| CliError::runtime(format!("{}: {source}", path.display())))?;
-    checksum_reader_with_size(BufReader::new(file))
-        .map_err(|error| error.with_context(path.display()))
+    checksum_reader_with_size(file).map_err(|error| error.with_context(path.display()))
 }
 
 fn checksum_reader<R: Read>(reader: R) -> Result<u32, CliError> {
     checksum_reader_with_size(reader).map(|(checksum, _)| checksum)
 }
 
-fn checksum_reader_with_size<R: Read>(mut reader: R) -> Result<(u32, u64), CliError> {
+thread_local! {
+    /// Read buffer reused across inputs. A fresh zeroed 1 MiB buffer per file
+    /// costs a 1 MiB memset (and with musl an mmap/munmap pair), which
+    /// dominated manifest creation for trees of many small files.
+    static READ_BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+fn checksum_reader_with_size<R: Read>(reader: R) -> Result<(u32, u64), CliError> {
+    READ_BUFFER.with_borrow_mut(|buffer| {
+        if buffer.is_empty() {
+            buffer.resize(BUFFER_SIZE, 0);
+        }
+        checksum_reader_into(reader, buffer)
+    })
+}
+
+fn checksum_reader_into<R: Read>(mut reader: R, buffer: &mut [u8]) -> Result<(u32, u64), CliError> {
     let mut checksum = 0;
     let mut size = 0u64;
-    let mut buffer = vec![0; BUFFER_SIZE];
 
     loop {
-        let read = match reader.read(&mut buffer) {
+        let read = match reader.read(buffer) {
             Ok(read) => read,
             // A signal arriving mid-read is not a failure; retry the read.
             Err(source) if source.kind() == ErrorKind::Interrupted => continue,
