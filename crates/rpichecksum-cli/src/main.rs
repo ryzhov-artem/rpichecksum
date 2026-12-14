@@ -387,7 +387,7 @@ fn format_checksum_line(checksum: u32, name: &str) -> String {
 
 fn collect_manifest_entries(root: &Path) -> Result<Vec<ManifestEntry>, CliError> {
     let mut files = Vec::new();
-    collect_regular_files(root, root, &mut files)?;
+    collect_regular_files(root, &mut files)?;
 
     let mut entries = Vec::with_capacity(files.len());
     for file in files {
@@ -407,11 +407,9 @@ fn collect_manifest_entries(root: &Path) -> Result<Vec<ManifestEntry>, CliError>
     Ok(entries)
 }
 
-fn collect_regular_files(
-    root: &Path,
-    current: &Path,
-    files: &mut Vec<PathBuf>,
-) -> Result<(), CliError> {
+/// Collects regular files below `current` in directory order; the caller
+/// sorts the resulting manifest entries once by their UTF-8 path.
+fn collect_regular_files(current: &Path, files: &mut Vec<PathBuf>) -> Result<(), CliError> {
     let mut children = Vec::new();
     for entry in fs::read_dir(current)
         .map_err(|source| CliError::runtime(format!("{}: {source}", current.display())))?
@@ -420,12 +418,6 @@ fn collect_regular_files(
             .map_err(|source| CliError::runtime(format!("{}: {source}", current.display())))?;
         children.push(entry.path());
     }
-
-    children.sort_by(|left, right| {
-        let left = left.strip_prefix(root).unwrap_or(left);
-        let right = right.strip_prefix(root).unwrap_or(right);
-        left.cmp(right)
-    });
 
     for path in children {
         let metadata = fs::symlink_metadata(&path)
@@ -436,7 +428,7 @@ fn collect_regular_files(
             continue;
         }
         if file_type.is_dir() {
-            collect_regular_files(root, &path, files)?;
+            collect_regular_files(&path, files)?;
         } else if file_type.is_file() {
             files.push(path);
         }
@@ -1450,6 +1442,27 @@ mod tests {
         let error = read_manifest(&manifest).unwrap_err();
         assert_eq!(error.exit_code, 2);
         assert!(error.message.contains(":1:"), "message={}", error.message);
+    }
+
+    #[test]
+    fn manifest_entries_are_sorted_by_path_string() {
+        let fixture = TestFixture::new("sorted-entries");
+        let root = fixture.path.join("data");
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::write(root.join("a/b"), b"1").unwrap();
+        fs::write(root.join("a-b"), b"2").unwrap();
+        fs::write(root.join("B"), b"3").unwrap();
+        let manifest = fixture.path.join("manifest.jsonl");
+        create_manifest_for_test(&root, &manifest);
+
+        let paths: Vec<String> = read_manifest(&manifest)
+            .unwrap()
+            .entries
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect();
+        // Byte order: 'B' < 'a', and '-' (0x2d) < '/' (0x2f).
+        assert_eq!(paths, ["B", "a-b", "a/b"]);
     }
 
     #[test]
