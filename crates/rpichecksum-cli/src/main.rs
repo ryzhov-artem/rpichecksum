@@ -34,15 +34,19 @@ fn main() {
     let code = match run() {
         Ok(()) => 0,
         Err(error) => {
-            if !error.message.is_empty() {
-                // Ignore failures: there is nowhere left to report them.
-                let _ = writeln!(io::stderr(), "{error}");
-            }
+            report_error(&error);
             error.exit_code
         }
     };
 
     process::exit(code);
+}
+
+fn report_error(error: &CliError) {
+    if !error.message.is_empty() {
+        // Ignore failures: there is nowhere left to report them.
+        let _ = writeln!(io::stderr(), "{error}");
+    }
 }
 
 fn run() -> Result<(), CliError> {
@@ -82,17 +86,30 @@ fn cmd_crc32c(args: &[String]) -> Result<(), CliError> {
         return Err(CliError::usage("crc32c requires at least one file or -"));
     }
 
+    // Like coreutils *sum tools, report an unreadable input and continue with
+    // the rest, then exit non-zero once every input has been attempted.
+    let mut failed = false;
     for arg in args {
-        let checksum = if arg == "-" {
-            checksum_reader(io::stdin().lock()).map_err(|error| error.with_context("stdin"))?
+        let result = if arg == "-" {
+            checksum_reader(io::stdin().lock()).map_err(|error| error.with_context("stdin"))
         } else {
-            checksum_file(Path::new(arg))?
+            checksum_file(Path::new(arg))
         };
 
-        outln!("{}", format_checksum_line(checksum, arg));
+        match result {
+            Ok(checksum) => outln!("{}", format_checksum_line(checksum, arg)),
+            Err(error) => {
+                failed = true;
+                report_error(&error);
+            }
+        }
     }
 
-    Ok(())
+    if failed {
+        Err(CliError::quiet(1))
+    } else {
+        Ok(())
+    }
 }
 
 fn cmd_manifest(args: &[String]) -> Result<(), CliError> {
@@ -1296,6 +1313,25 @@ mod tests {
             }
             other => panic!("expected failure, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn crc32c_continues_past_unreadable_inputs_and_fails() {
+        let fixture = TestFixture::new("crc32c-continue");
+        let readable = fixture.path.join("readable.txt");
+        fs::write(&readable, b"123456789").unwrap();
+        let missing = fixture.path.join("missing.txt");
+
+        let error = cmd_crc32c(&[
+            missing.display().to_string(),
+            readable.display().to_string(),
+        ])
+        .unwrap_err();
+
+        // The per-file error was already reported; only the status remains.
+        assert_eq!(error.exit_code, 1);
+        assert!(error.message.is_empty());
+        cmd_crc32c(&[readable.display().to_string()]).unwrap();
     }
 
     #[test]
