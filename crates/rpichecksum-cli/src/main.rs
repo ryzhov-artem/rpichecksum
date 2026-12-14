@@ -326,13 +326,26 @@ fn parse_u64(value: &str, label: &str) -> Result<u64, CliError> {
 }
 
 fn checksum_file(path: &Path) -> Result<u32, CliError> {
-    let file = File::open(path)
-        .map_err(|source| CliError::runtime(format!("{}: {source}", path.display())))?;
-    checksum_reader(BufReader::new(file)).map_err(|error| error.with_context(path.display()))
+    checksum_file_with_size(path).map(|(checksum, _)| checksum)
 }
 
-fn checksum_reader<R: Read>(mut reader: R) -> Result<u32, CliError> {
+/// Returns the checksum together with the number of bytes it covers, so that
+/// callers compare sizes against the data actually read rather than metadata
+/// taken at a different moment.
+fn checksum_file_with_size(path: &Path) -> Result<(u32, u64), CliError> {
+    let file = File::open(path)
+        .map_err(|source| CliError::runtime(format!("{}: {source}", path.display())))?;
+    checksum_reader_with_size(BufReader::new(file))
+        .map_err(|error| error.with_context(path.display()))
+}
+
+fn checksum_reader<R: Read>(reader: R) -> Result<u32, CliError> {
+    checksum_reader_with_size(reader).map(|(checksum, _)| checksum)
+}
+
+fn checksum_reader_with_size<R: Read>(mut reader: R) -> Result<(u32, u64), CliError> {
     let mut checksum = 0;
+    let mut size = 0u64;
     let mut buffer = vec![0; BUFFER_SIZE];
 
     loop {
@@ -343,10 +356,11 @@ fn checksum_reader<R: Read>(mut reader: R) -> Result<u32, CliError> {
             Err(source) => return Err(CliError::runtime(format!("read failed: {source}"))),
         };
         if read == 0 {
-            return Ok(checksum);
+            return Ok((checksum, size));
         }
 
         checksum = crc32c_with_seed(checksum, &buffer[..read]);
+        size += read as u64;
     }
 }
 
@@ -381,13 +395,11 @@ fn collect_manifest_entries(root: &Path) -> Result<Vec<ManifestEntry>, CliError>
             .strip_prefix(root)
             .map_err(|source| CliError::runtime(format!("{}: {source}", file.display())))?;
         let relative = path_to_manifest_string(relative)?;
-        let metadata = fs::metadata(&file)
-            .map_err(|source| CliError::runtime(format!("{}: {source}", file.display())))?;
-        let checksum = checksum_file(&file)?;
+        let (checksum, size) = checksum_file_with_size(&file)?;
 
         entries.push(ManifestEntry {
             path: relative,
-            size: metadata.len(),
+            size,
             crc32c: checksum,
         });
     }
@@ -622,10 +634,17 @@ fn verify_manifest_entry(root: &Path, entry: &ManifestEntry) -> VerifyResult {
         ));
     }
 
-    let checksum = match checksum_file(path) {
-        Ok(checksum) => checksum,
+    let (checksum, size_read) = match checksum_file_with_size(path) {
+        Ok(result) => result,
         Err(error) => return VerifyResult::Failed(error.message),
     };
+    // The file may have changed between the metadata check and the read.
+    if size_read != entry.size {
+        return VerifyResult::Failed(format!(
+            "size expected {} got {size_read} while reading",
+            entry.size
+        ));
+    }
 
     if checksum != entry.crc32c {
         VerifyResult::Failed(format!(
@@ -1332,6 +1351,16 @@ mod tests {
         assert_eq!(error.exit_code, 1);
         assert!(error.message.is_empty());
         cmd_crc32c(&[readable.display().to_string()]).unwrap();
+    }
+
+    #[test]
+    fn checksum_reader_counts_bytes_read() {
+        for len in [0, 1, BUFFER_SIZE, BUFFER_SIZE + 17] {
+            let data = deterministic_buffer(len).unwrap();
+            let (checksum, size) = checksum_reader_with_size(Cursor::new(&data)).unwrap();
+            assert_eq!(checksum, rpichecksum_core::crc32c(&data), "len={len}");
+            assert_eq!(size, len as u64, "len={len}");
+        }
     }
 
     #[test]
