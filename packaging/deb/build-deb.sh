@@ -25,33 +25,56 @@ if [[ "$host_arch" != "$deb_arch" && "$force" -ne 1 ]]; then
 fi
 
 cd "$repo_root"
-version="$(cargo pkgid -p rpichecksum-cli | sed 's/.*#//')"
+for tool in dpkg-shlibdeps dpkg-gencontrol; do
+    command -v "$tool" >/dev/null || {
+        echo "$tool is required (install dpkg-dev)" >&2
+        exit 1
+    }
+done
+
+target_dir="${repo_root}/target"
 dist_dir="${repo_root}/dist"
-pkg_root="$(mktemp -d "${TMPDIR:-/tmp}/${package}-deb.XXXXXX")"
-deb_file="${dist_dir}/${package}_${version}_${deb_arch}.deb"
+work_dir="$(mktemp -d "${TMPDIR:-/tmp}/${package}-deb.XXXXXX")"
+pkg_root="${work_dir}/package"
 
 cleanup() {
-    rm -rf "$pkg_root"
+    rm -rf -- "$work_dir"
 }
 trap cleanup EXIT
 
-cargo build --release -p rpichecksum-cli
+cargo build --locked --release --target-dir "$target_dir" -p rpichecksum-cli
+package_id="$(cargo pkgid --locked -p rpichecksum-cli)"
+version="${package_id##*#}"
+version="${version##*@}"
+deb_file="${dist_dir}/${package}_${version}_${deb_arch}.deb"
 
-mkdir -p "$pkg_root/DEBIAN"
-mkdir -p "$pkg_root/usr/bin"
-mkdir -p "$pkg_root/usr/share/doc/${package}"
-mkdir -p "$dist_dir"
-chmod 0755 "$pkg_root" "$pkg_root/DEBIAN"
+binary="$target_dir/release/rpichecksum"
+elf_header="$(LC_ALL=C readelf -h -- "$binary")"
+if ! grep -Eq 'Machine:[[:space:]]+AArch64$' <<<"$elf_header"; then
+    echo "refusing to package a non-AArch64 binary as arm64: $binary" >&2
+    exit 1
+fi
 
-install -m 0755 "$repo_root/target/release/rpichecksum" "$pkg_root/usr/bin/rpichecksum"
+mkdir -p "$pkg_root/DEBIAN" "$pkg_root/usr/bin" "$pkg_root/usr/share/doc/${package}" \
+    "$work_dir/debian" "$dist_dir"
+
+install -m 0755 "$binary" "$pkg_root/usr/bin/rpichecksum"
 install -m 0644 "$repo_root/README.md" "$pkg_root/usr/share/doc/${package}/README.md"
 install -m 0644 "$repo_root/docs/validation/raspberry-pi-5.md" \
     "$pkg_root/usr/share/doc/${package}/raspberry-pi-5-validation.md"
 install -m 0644 "$script_dir/copyright" "$pkg_root/usr/share/doc/${package}/copyright"
 gzip -n -9 -c "$script_dir/changelog.Debian" \
     > "$pkg_root/usr/share/doc/${package}/changelog.Debian.gz"
-sed "s/@VERSION@/${version}/g" "$script_dir/control.template" > "$pkg_root/DEBIAN/control"
+chmod 0644 "$pkg_root/usr/share/doc/${package}/changelog.Debian.gz"
 find "$pkg_root" -type d -exec chmod 0755 {} +
+
+cp "$script_dir/control" "$work_dir/debian/control"
+(
+    cd "$work_dir"
+    dpkg-shlibdeps -e"$pkg_root/usr/bin/rpichecksum"
+    # Keep the local binary package version independent of the archive changelog.
+    dpkg-gencontrol -p"$package" -P"$pkg_root" -l"$script_dir/changelog.Debian" -v"$version" -USource
+)
 
 dpkg-deb --root-owner-group --build "$pkg_root" "$deb_file"
 

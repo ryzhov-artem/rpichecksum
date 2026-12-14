@@ -1,6 +1,7 @@
 # Debian Packaging
 
-Build a local arm64 package:
+Build a local arm64 package with Rust and Cargo, a C compiler, `dpkg-dev`,
+and `binutils`:
 
 ```sh
 packaging/deb/build-deb.sh
@@ -8,13 +9,15 @@ packaging/deb/build-deb.sh
 
 The script:
 
-- refuses to build unless `dpkg --print-architecture` is `arm64`, unless
-  `--force` is passed;
-- reads the Debian package version from `cargo pkgid -p rpichecksum-cli`;
-- runs `cargo build --release -p rpichecksum-cli`;
+- checks the host architecture and verifies that the binary is an AArch64 ELF.
+  `--force` only bypasses the host check;
+- reads the Debian package version from locked Cargo metadata;
+- runs `cargo build --locked --release -p rpichecksum-cli`;
 - installs the binary at `/usr/bin/rpichecksum`;
 - installs the project README, Raspberry Pi validation note, Debian copyright,
   and compressed Debian changelog under `/usr/share/doc/rpichecksum/`;
+- derives shared-library dependencies from the built binary with
+  `dpkg-shlibdeps` and generates `Installed-Size` with `dpkg-gencontrol`;
 - writes `dist/rpichecksum_<cargo-version>_arm64.deb`;
 - does not install the package system-wide.
 

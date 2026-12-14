@@ -1,9 +1,12 @@
-Package: rpichecksum
-Version: @VERSION@
+Source: rpichecksum
 Section: utils
 Priority: optional
-Architecture: arm64
 Maintainer: Artem R <topmarnet@gmail.com>
+Homepage: https://github.com/ryzhov-artem/rpichecksum
+
+Package: rpichecksum
+Architecture: arm64
+Depends: ${shlibs:Depends}
 Description: Raspberry Pi optimized CRC32C checksum utility
  rpichecksum provides hardware-accelerated CRC32C on AArch64 systems
  with the CRC extension, plus manifest creation, verification, and
