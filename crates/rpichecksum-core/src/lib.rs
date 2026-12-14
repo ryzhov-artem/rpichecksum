@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Crc32cBackend {
     Scalar,
@@ -71,17 +73,24 @@ pub fn crc32c_scalar_reference_with_seed(seed: u32, bytes: &[u8]) -> u32 {
     unsafe { rpichecksum_crc32c_scalar(seed, bytes.as_ptr(), bytes.len()) }
 }
 
+/// Returns the backend used by [`crc32c`] and [`crc32c_with_seed`].
+///
+/// The choice depends on `RPICHECKSUM_BACKEND` and CPU features, and is made
+/// once per process: callers checksum data in chunks, and reading the
+/// environment on every chunk is measurable overhead. Changing the variable
+/// after the first call therefore has no effect.
 pub fn backend() -> Crc32cBackend {
-    match backend_override() {
-        BackendOverride::Auto => detected_backend(),
+    static BACKEND: OnceLock<Crc32cBackend> = OnceLock::new();
+    *BACKEND.get_or_init(|| select_backend(backend_override(), aarch64_crc_runtime_available()))
+}
+
+fn select_backend(request: BackendOverride, aarch64_crc_available: bool) -> Crc32cBackend {
+    match request {
+        BackendOverride::Auto if aarch64_crc_available => Crc32cBackend::Aarch64Crc,
+        BackendOverride::Auto => Crc32cBackend::Scalar,
         BackendOverride::Scalar => Crc32cBackend::Scalar,
-        BackendOverride::Aarch64Crc => {
-            if aarch64_crc_runtime_available() {
-                Crc32cBackend::Aarch64Crc
-            } else {
-                Crc32cBackend::Scalar
-            }
-        }
+        BackendOverride::Aarch64Crc if aarch64_crc_available => Crc32cBackend::Aarch64Crc,
+        BackendOverride::Aarch64Crc => Crc32cBackend::Scalar,
     }
 }
 
@@ -135,11 +144,15 @@ pub fn aarch64_pmull_detected() -> bool {
     false
 }
 
+/// Reads `RPICHECKSUM_BACKEND` once per process; see [`backend`].
 fn backend_override() -> BackendOverride {
-    std::env::var(BACKEND_ENV)
-        .ok()
-        .and_then(|value| parse_backend_override(&value))
-        .unwrap_or(BackendOverride::Auto)
+    static OVERRIDE: OnceLock<BackendOverride> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        std::env::var(BACKEND_ENV)
+            .ok()
+            .and_then(|value| parse_backend_override(&value))
+            .unwrap_or(BackendOverride::Auto)
+    })
 }
 
 fn parse_backend_override(value: &str) -> Option<BackendOverride> {
@@ -165,6 +178,28 @@ mod tests {
         }
 
         bytes
+    }
+
+    #[test]
+    fn backend_selection_honors_override_and_availability() {
+        use BackendOverride as Request;
+        use Crc32cBackend as Selected;
+
+        assert_eq!(select_backend(Request::Auto, true), Selected::Aarch64Crc);
+        assert_eq!(select_backend(Request::Auto, false), Selected::Scalar);
+        assert_eq!(select_backend(Request::Scalar, true), Selected::Scalar);
+        assert_eq!(
+            select_backend(Request::Aarch64Crc, true),
+            Selected::Aarch64Crc
+        );
+        // An unavailable request falls back rather than claiming hardware.
+        assert_eq!(select_backend(Request::Aarch64Crc, false), Selected::Scalar);
+    }
+
+    #[test]
+    fn backend_is_stable_across_calls() {
+        assert_eq!(backend(), backend());
+        assert_eq!(environment_override(), environment_override());
     }
 
     #[test]
