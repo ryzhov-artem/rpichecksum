@@ -152,12 +152,15 @@ fn cmd_manifest_create(args: &[String]) -> Result<(), CliError> {
     write_manifest(&root, &entries, &output)
 }
 
+const MANIFEST_VERIFY_USAGE: &str = "usage: rpichecksum manifest verify FILE [--root DIR]";
+
 fn cmd_manifest_verify(args: &[String]) -> Result<(), CliError> {
-    if args.len() != 1 {
-        return Err(CliError::usage("usage: rpichecksum manifest verify FILE"));
+    let verify = parse_manifest_verify_args(args)?;
+    let mut manifest = read_manifest(Path::new(&verify.manifest))?;
+    if let Some(root) = &verify.root {
+        manifest.root = resolve_verify_root(root)?;
     }
 
-    let manifest = read_manifest(Path::new(&args[0]))?;
     let mut ok = 0usize;
     let mut failed = 0usize;
     let mut missing = 0usize;
@@ -189,6 +192,54 @@ fn cmd_manifest_verify(args: &[String]) -> Result<(), CliError> {
     } else {
         Err(CliError::quiet(1))
     }
+}
+
+fn parse_manifest_verify_args(args: &[String]) -> Result<VerifyArgs, CliError> {
+    let mut manifest = None;
+    let mut root = None;
+    let mut index = 0;
+
+    while index < args.len() {
+        match args[index].as_str() {
+            "--root" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    return Err(CliError::usage(
+                        "manifest verify --root requires a directory",
+                    ));
+                };
+                if root.replace(value.clone()).is_some() {
+                    return Err(CliError::usage(
+                        "manifest verify --root given more than once",
+                    ));
+                }
+            }
+            value if manifest.is_none() => manifest = Some(value.to_owned()),
+            _ => return Err(CliError::usage(MANIFEST_VERIFY_USAGE)),
+        }
+
+        index += 1;
+    }
+
+    Ok(VerifyArgs {
+        manifest: manifest.ok_or_else(|| CliError::usage(MANIFEST_VERIFY_USAGE))?,
+        root,
+    })
+}
+
+/// Resolves a `--root` override the same way `manifest create` resolves its
+/// input, so a tree can be verified after it was moved or copied elsewhere.
+fn resolve_verify_root(root: &str) -> Result<PathBuf, CliError> {
+    let resolved =
+        fs::canonicalize(root).map_err(|source| CliError::runtime(format!("{root}: {source}")))?;
+    if !resolved.is_dir() {
+        return Err(CliError::runtime(format!(
+            "{} is not a directory",
+            resolved.display()
+        )));
+    }
+
+    Ok(resolved)
 }
 
 fn cmd_bench(args: &[String]) -> Result<(), CliError> {
@@ -843,7 +894,7 @@ fn print_usage() -> Result<(), CliError> {
     outln!("  rpichecksum crc32c FILE...");
     outln!("  rpichecksum crc32c -");
     outln!("  rpichecksum manifest create PATH --output FILE");
-    outln!("  rpichecksum manifest verify FILE");
+    outln!("  rpichecksum manifest verify FILE [--root DIR]");
     outln!("  rpichecksum bench --size BYTES --iterations N [--compare]");
     Ok(())
 }
@@ -927,6 +978,12 @@ enum VerifyResult {
     Ok,
     Missing,
     Failed(String),
+}
+
+#[derive(Debug)]
+struct VerifyArgs {
+    manifest: String,
+    root: Option<String>,
 }
 
 #[derive(Debug)]
@@ -1522,6 +1579,64 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(names, ["manifest.jsonl"]);
+    }
+
+    #[test]
+    fn manifest_verify_args_accept_root_in_any_position() {
+        for args in [
+            ["m.jsonl", "--root", "/data"],
+            ["--root", "/data", "m.jsonl"],
+        ] {
+            let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+            let parsed = parse_manifest_verify_args(&args).unwrap();
+            assert_eq!(parsed.manifest, "m.jsonl");
+            assert_eq!(parsed.root.as_deref(), Some("/data"));
+        }
+    }
+
+    #[test]
+    fn manifest_verify_args_reject_invalid_usage() {
+        for args in [
+            &[][..],
+            &["--root"][..],
+            &["--root", "/data"][..],
+            &["a.jsonl", "b.jsonl"][..],
+            &["m.jsonl", "--root", "/a", "--root", "/b"][..],
+        ] {
+            let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+            let error = parse_manifest_verify_args(&args).unwrap_err();
+            assert_eq!(error.exit_code, 2, "args={args:?}");
+        }
+    }
+
+    #[test]
+    fn manifest_verify_root_override_checks_a_moved_tree() {
+        let fixture = TestFixture::new("root-override");
+        let root = fixture.path.join("data");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub/item.txt"), b"stable").unwrap();
+        let manifest = fixture.path.join("manifest.jsonl").display().to_string();
+        create_manifest_for_test(&root, Path::new(&manifest));
+
+        let moved = fixture.path.join("moved");
+        fs::rename(&root, &moved).unwrap();
+        let moved = moved.display().to_string();
+
+        assert_eq!(
+            cmd_manifest_verify(std::slice::from_ref(&manifest))
+                .unwrap_err()
+                .exit_code,
+            1
+        );
+        cmd_manifest_verify(&[manifest.clone(), "--root".to_owned(), moved]).unwrap();
+
+        let error = cmd_manifest_verify(&[
+            manifest,
+            "--root".to_owned(),
+            fixture.path.join("absent").display().to_string(),
+        ])
+        .unwrap_err();
+        assert_eq!(error.exit_code, 1);
     }
 
     #[test]

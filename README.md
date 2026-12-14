@@ -75,6 +75,12 @@ Verify a manifest:
 rpichecksum manifest verify data.rpichecksum.jsonl
 ```
 
+Verify a tree that was moved or copied elsewhere, ignoring the recorded root:
+
+```sh
+rpichecksum manifest verify data.rpichecksum.jsonl --root /mnt/backup/data
+```
+
 Run a benchmark:
 
 ```sh
@@ -103,7 +109,8 @@ Each following line records one regular file:
 ```
 
 `manifest create` writes `root` as an absolute canonical path. `manifest verify`
-reads that root and verifies every file path relative to it. v0.1 does not
+reads that root and verifies every file path relative to it, unless
+`--root DIR` names a different directory to verify against. v0.1 does not
 follow symlinks. Symlinks are ignored during manifest creation, and a manifest
 entry that resolves to a symlink during verification is reported as failed.
 
