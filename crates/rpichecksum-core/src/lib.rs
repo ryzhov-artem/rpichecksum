@@ -168,6 +168,20 @@ fn parse_backend_override(value: &str) -> Option<BackendOverride> {
 mod tests {
     use super::*;
 
+    fn independent_rust_reference_with_seed(seed: u32, bytes: &[u8]) -> u32 {
+        const CASTAGNOLI_REFLECTED: u32 = 0x82f6_3b78;
+        let mut crc = !seed;
+
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (CASTAGNOLI_REFLECTED & 0u32.wrapping_sub(crc & 1));
+            }
+        }
+
+        !crc
+    }
+
     fn deterministic_bytes(len: usize) -> Vec<u8> {
         let mut value = 0x1234_5678u32;
         let mut bytes = Vec::with_capacity(len);
@@ -200,6 +214,33 @@ mod tests {
     fn backend_is_stable_across_calls() {
         assert_eq!(backend(), backend());
         assert_eq!(environment_override(), environment_override());
+    }
+
+    #[test]
+    fn scalar_matches_independent_bitwise_reference() {
+        let data = deterministic_bytes(4096 + 16);
+
+        for len in 0..=4096 {
+            for seed in [0, 0x1234_abcd] {
+                assert_eq!(
+                    crc32c_scalar_reference_with_seed(seed, &data[..len]),
+                    independent_rust_reference_with_seed(seed, &data[..len]),
+                    "len={len} seed={seed:#x}"
+                );
+            }
+        }
+
+        // Slicing-by-8 loads eight bytes at a time; cover every alignment.
+        for offset in 1..16 {
+            for len in [0, 1, 7, 8, 9, 15, 16, 17, 63, 64, 65, 4096] {
+                let slice = &data[offset..offset + len];
+                assert_eq!(
+                    crc32c_scalar_reference(slice),
+                    independent_rust_reference_with_seed(0, slice),
+                    "offset={offset} len={len}"
+                );
+            }
+        }
     }
 
     #[test]
