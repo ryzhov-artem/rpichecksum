@@ -21,7 +21,9 @@ The core Rust API accepts safe `&[u8]` inputs and dispatches at runtime:
 
 - `Aarch64Crc` on AArch64 Linux when the C backend was compiled and the CPU
   reports the `crc` feature.
-- `Scalar` everywhere else.
+- `X86Sse42` on x86_64 when the C backend was compiled and the CPU reports
+  SSE4.2.
+- `Scalar` everywhere else: a portable slicing-by-8 implementation.
 
 On Raspberry Pi 5, the expected backend is `Aarch64Crc`. v0.1 uses the ARM CRC
 instructions. PMULL may be detected and reported by `info`, but PMULL is not
@@ -41,6 +43,7 @@ Supported values:
 - `scalar` forces the portable scalar implementation.
 - `aarch64-crc` requests the AArch64 CRC backend and falls back to scalar if the
   CPU or binary does not support it.
+- `x86-sse42` requests the x86_64 SSE4.2 backend, with the same fallback.
 
 ## CLI
 

@@ -4,6 +4,7 @@ use std::sync::OnceLock;
 pub enum Crc32cBackend {
     Scalar,
     Aarch64Crc,
+    X86Sse42,
 }
 
 impl Crc32cBackend {
@@ -11,6 +12,7 @@ impl Crc32cBackend {
         match self {
             Self::Scalar => "scalar",
             Self::Aarch64Crc => "aarch64-crc",
+            Self::X86Sse42 => "x86-sse42",
         }
     }
 }
@@ -20,6 +22,7 @@ enum BackendOverride {
     Auto,
     Scalar,
     Aarch64Crc,
+    X86Sse42,
 }
 
 impl BackendOverride {
@@ -28,6 +31,7 @@ impl BackendOverride {
             Self::Auto => "auto",
             Self::Scalar => "scalar",
             Self::Aarch64Crc => "aarch64-crc",
+            Self::X86Sse42 => "x86-sse42",
         }
     }
 }
@@ -41,6 +45,11 @@ extern "C" {
 #[cfg(rpichecksum_aarch64_crc_c)]
 extern "C" {
     fn rpichecksum_crc32c_aarch64(seed: u32, data: *const u8, len: usize) -> u32;
+}
+
+#[cfg(rpichecksum_x86_sse42_c)]
+extern "C" {
+    fn rpichecksum_crc32c_x86_sse42(seed: u32, data: *const u8, len: usize) -> u32;
 }
 
 pub fn crc32c(bytes: &[u8]) -> u32 {
@@ -62,6 +71,10 @@ pub fn crc32c_with_seed_and_backend(seed: u32, bytes: &[u8], backend: Crc32cBack
             crc32c_aarch64_with_seed(seed, bytes)
         }
         Crc32cBackend::Aarch64Crc => crc32c_scalar_reference_with_seed(seed, bytes),
+        Crc32cBackend::X86Sse42 if x86_sse42_runtime_available() => {
+            crc32c_x86_sse42_with_seed(seed, bytes)
+        }
+        Crc32cBackend::X86Sse42 => crc32c_scalar_reference_with_seed(seed, bytes),
     }
 }
 
@@ -81,25 +94,38 @@ pub fn crc32c_scalar_reference_with_seed(seed: u32, bytes: &[u8]) -> u32 {
 /// after the first call therefore has no effect.
 pub fn backend() -> Crc32cBackend {
     static BACKEND: OnceLock<Crc32cBackend> = OnceLock::new();
-    *BACKEND.get_or_init(|| select_backend(backend_override(), aarch64_crc_runtime_available()))
+    *BACKEND.get_or_init(|| {
+        select_backend(
+            backend_override(),
+            aarch64_crc_runtime_available(),
+            x86_sse42_runtime_available(),
+        )
+    })
 }
 
-fn select_backend(request: BackendOverride, aarch64_crc_available: bool) -> Crc32cBackend {
+fn select_backend(
+    request: BackendOverride,
+    aarch64_crc_available: bool,
+    x86_sse42_available: bool,
+) -> Crc32cBackend {
     match request {
         BackendOverride::Auto if aarch64_crc_available => Crc32cBackend::Aarch64Crc,
+        BackendOverride::Auto if x86_sse42_available => Crc32cBackend::X86Sse42,
         BackendOverride::Auto => Crc32cBackend::Scalar,
         BackendOverride::Scalar => Crc32cBackend::Scalar,
         BackendOverride::Aarch64Crc if aarch64_crc_available => Crc32cBackend::Aarch64Crc,
         BackendOverride::Aarch64Crc => Crc32cBackend::Scalar,
+        BackendOverride::X86Sse42 if x86_sse42_available => Crc32cBackend::X86Sse42,
+        BackendOverride::X86Sse42 => Crc32cBackend::Scalar,
     }
 }
 
 pub fn detected_backend() -> Crc32cBackend {
-    if aarch64_crc_runtime_available() {
-        Crc32cBackend::Aarch64Crc
-    } else {
-        Crc32cBackend::Scalar
-    }
+    select_backend(
+        BackendOverride::Auto,
+        aarch64_crc_runtime_available(),
+        x86_sse42_runtime_available(),
+    )
 }
 
 pub fn environment_override() -> &'static str {
@@ -114,6 +140,36 @@ fn crc32c_aarch64_with_seed(seed: u32, bytes: &[u8]) -> u32 {
 #[cfg(not(rpichecksum_aarch64_crc_c))]
 fn crc32c_aarch64_with_seed(_seed: u32, _bytes: &[u8]) -> u32 {
     unreachable!("AArch64 CRC backend is not compiled")
+}
+
+#[cfg(rpichecksum_x86_sse42_c)]
+fn crc32c_x86_sse42_with_seed(seed: u32, bytes: &[u8]) -> u32 {
+    // SAFETY: the pointer and length come from a valid slice, and callers
+    // reach this only after x86_sse42_runtime_available() confirmed SSE4.2.
+    unsafe { rpichecksum_crc32c_x86_sse42(seed, bytes.as_ptr(), bytes.len()) }
+}
+
+#[cfg(not(rpichecksum_x86_sse42_c))]
+fn crc32c_x86_sse42_with_seed(_seed: u32, _bytes: &[u8]) -> u32 {
+    unreachable!("x86_64 SSE4.2 backend is not compiled")
+}
+
+pub fn x86_sse42_runtime_available() -> bool {
+    x86_sse42_compiled() && x86_sse42_detected()
+}
+
+pub fn x86_sse42_compiled() -> bool {
+    cfg!(rpichecksum_x86_sse42_c)
+}
+
+#[cfg(target_arch = "x86_64")]
+pub fn x86_sse42_detected() -> bool {
+    std::arch::is_x86_feature_detected!("sse4.2")
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn x86_sse42_detected() -> bool {
+    false
 }
 
 pub fn aarch64_crc_runtime_available() -> bool {
@@ -160,6 +216,7 @@ fn parse_backend_override(value: &str) -> Option<BackendOverride> {
         "" | "auto" => Some(BackendOverride::Auto),
         "scalar" => Some(BackendOverride::Scalar),
         "aarch64-crc" => Some(BackendOverride::Aarch64Crc),
+        "x86-sse42" => Some(BackendOverride::X86Sse42),
         _ => None,
     }
 }
@@ -199,15 +256,39 @@ mod tests {
         use BackendOverride as Request;
         use Crc32cBackend as Selected;
 
-        assert_eq!(select_backend(Request::Auto, true), Selected::Aarch64Crc);
-        assert_eq!(select_backend(Request::Auto, false), Selected::Scalar);
-        assert_eq!(select_backend(Request::Scalar, true), Selected::Scalar);
         assert_eq!(
-            select_backend(Request::Aarch64Crc, true),
+            select_backend(Request::Auto, true, false),
             Selected::Aarch64Crc
         );
+        assert_eq!(
+            select_backend(Request::Auto, false, true),
+            Selected::X86Sse42
+        );
+        assert_eq!(
+            select_backend(Request::Auto, false, false),
+            Selected::Scalar
+        );
+        assert_eq!(
+            select_backend(Request::Scalar, true, true),
+            Selected::Scalar
+        );
+        assert_eq!(
+            select_backend(Request::Aarch64Crc, true, false),
+            Selected::Aarch64Crc
+        );
+        assert_eq!(
+            select_backend(Request::X86Sse42, false, true),
+            Selected::X86Sse42
+        );
         // An unavailable request falls back rather than claiming hardware.
-        assert_eq!(select_backend(Request::Aarch64Crc, false), Selected::Scalar);
+        assert_eq!(
+            select_backend(Request::Aarch64Crc, false, true),
+            Selected::Scalar
+        );
+        assert_eq!(
+            select_backend(Request::X86Sse42, true, false),
+            Selected::Scalar
+        );
     }
 
     #[test]
@@ -237,6 +318,25 @@ mod tests {
                 assert_eq!(
                     crc32c_scalar_reference(slice),
                     independent_rust_reference_with_seed(0, slice),
+                    "offset={offset} len={len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn x86_sse42_matches_independent_reference_when_available() {
+        if !x86_sse42_runtime_available() {
+            return;
+        }
+
+        let data = deterministic_bytes(4096 + 16);
+        for offset in 0..16 {
+            for len in (0..=257).chain([4095, 4096]) {
+                let slice = &data[offset..offset + len];
+                assert_eq!(
+                    crc32c_with_seed_and_backend(0x1234_abcd, slice, Crc32cBackend::X86Sse42),
+                    independent_rust_reference_with_seed(0x1234_abcd, slice),
                     "offset={offset} len={len}"
                 );
             }

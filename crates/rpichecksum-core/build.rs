@@ -44,9 +44,11 @@ fn write_crc32c_table(out_dir: &Path) {
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(rpichecksum_aarch64_crc_c)");
+    println!("cargo:rustc-check-cfg=cfg(rpichecksum_x86_sse42_c)");
     println!("cargo:rerun-if-changed=c/rpichecksum_crc32c.h");
     println!("cargo:rerun-if-changed=c/crc32c_scalar.c");
     println!("cargo:rerun-if-changed=c/crc32c_aarch64.c");
+    println!("cargo:rerun-if-changed=c/crc32c_x86_sse42.c");
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
     write_crc32c_table(&out_dir);
@@ -67,6 +69,21 @@ fn main() {
         match build.try_compile("rpichecksum_crc32c_aarch64") {
             Ok(()) => println!("cargo:rustc-cfg=rpichecksum_aarch64_crc_c"),
             Err(error) => println!("cargo:warning=AArch64 CRC32C C backend disabled: {error}"),
+        }
+    }
+
+    if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64") {
+        let mut build = cc::Build::new();
+        build.include("c").file("c/crc32c_x86_sse42.c");
+        // As with AArch64 CRC, enable SSE4.2 only for this compilation unit so
+        // the rest of the binary runs on baseline x86_64 CPUs.
+        build.flag_if_supported("-msse4.2");
+
+        match build.try_compile("rpichecksum_crc32c_x86_sse42") {
+            Ok(()) => println!("cargo:rustc-cfg=rpichecksum_x86_sse42_c"),
+            Err(error) => {
+                println!("cargo:warning=x86_64 SSE4.2 CRC32C C backend disabled: {error}")
+            }
         }
     }
 }

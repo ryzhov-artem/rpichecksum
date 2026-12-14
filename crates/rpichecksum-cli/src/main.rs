@@ -10,7 +10,8 @@ use std::time::Instant;
 
 use rpichecksum_core::{
     aarch64_crc_detected, aarch64_pmull_detected, backend, crc32c_with_seed,
-    crc32c_with_seed_and_backend, detected_backend, environment_override, Crc32cBackend,
+    crc32c_with_seed_and_backend, detected_backend, environment_override, x86_sse42_detected,
+    Crc32cBackend,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -78,6 +79,7 @@ fn cmd_info() -> Result<(), CliError> {
     outln!("backend_override: {}", environment_override());
     outln!("aarch64_crc: {}", yes_no(aarch64_crc_detected()));
     outln!("aarch64_pmull: {}", yes_no(aarch64_pmull_detected()));
+    outln!("x86_sse42: {}", yes_no(x86_sse42_detected()));
     outln!("deb_arch: {}", deb_arch());
     outln!("note: v0.1 uses CRC hardware, not PMULL");
     Ok(())
