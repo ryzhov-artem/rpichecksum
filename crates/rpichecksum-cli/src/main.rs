@@ -77,7 +77,7 @@ fn cmd_crc32c(args: &[String]) -> Result<(), CliError> {
             checksum_file(Path::new(arg))?
         };
 
-        println!("{checksum:08x}  {arg}");
+        println!("{}", format_checksum_line(checksum, arg));
     }
 
     Ok(())
@@ -315,6 +315,27 @@ fn checksum_reader<R: Read>(mut reader: R) -> Result<u32, CliError> {
 
         checksum = crc32c_with_seed(checksum, &buffer[..read]);
     }
+}
+
+/// Formats one `crc32c` output line using the coreutils `*sum` convention:
+/// names containing a backslash, newline, or carriage return are escaped and
+/// the line is prefixed with `\`, so every result occupies exactly one line.
+fn format_checksum_line(checksum: u32, name: &str) -> String {
+    if !name.contains(['\\', '\n', '\r']) {
+        return format!("{checksum:08x}  {name}");
+    }
+
+    let mut escaped = String::with_capacity(name.len() + 2);
+    for character in name.chars() {
+        match character {
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            character => escaped.push(character),
+        }
+    }
+
+    format!("\\{checksum:08x}  {escaped}")
 }
 
 fn collect_manifest_entries(root: &Path) -> Result<Vec<ManifestEntry>, CliError> {
@@ -1114,6 +1135,27 @@ mod tests {
                 error.message
             );
         }
+    }
+
+    #[test]
+    fn checksum_line_leaves_plain_names_unescaped() {
+        assert_eq!(
+            format_checksum_line(0xe306_9283, "dir/file name.txt"),
+            "e3069283  dir/file name.txt"
+        );
+        assert_eq!(format_checksum_line(0, "-"), "00000000  -");
+    }
+
+    #[test]
+    fn checksum_line_escapes_names_like_coreutils() {
+        assert_eq!(
+            format_checksum_line(0xc1d0_4330, "n\nl"),
+            "\\c1d04330  n\\nl"
+        );
+        assert_eq!(
+            format_checksum_line(0xc1d0_4330, "a\\b\rc"),
+            "\\c1d04330  a\\\\b\\rc"
+        );
     }
 
     #[test]
