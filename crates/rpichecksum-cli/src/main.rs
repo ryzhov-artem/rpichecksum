@@ -334,7 +334,7 @@ fn collect_manifest_entries(root: &Path) -> Result<Vec<ManifestEntry>, CliError>
         entries.push(ManifestEntry {
             path: relative,
             size: metadata.len(),
-            crc32c: format!("{checksum:08x}"),
+            crc32c: checksum,
         });
     }
 
@@ -438,10 +438,10 @@ fn write_manifest(root: &Path, entries: &[ManifestEntry], output: &Path) -> Resu
     for entry in entries {
         writeln!(
             writer,
-            "{{\"path\":\"{}\",\"size\":{},\"crc32c\":\"{}\"}}",
+            "{{\"path\":\"{}\",\"size\":{},\"crc32c\":\"{:08x}\"}}",
             json_escape(&entry.path),
             entry.size,
-            json_escape(&entry.crc32c)
+            entry.crc32c
         )
         .map_err(|source| CliError::runtime(format!("{}: {source}", output.display())))?;
     }
@@ -521,13 +521,12 @@ fn parse_manifest_entry(line: &str) -> Result<ManifestEntry, CliError> {
     let path = object.required_string("path")?;
     validate_manifest_relative_path(&path)?;
     let size = object.required_u64("size")?;
-    let crc32c = object.required_string("crc32c")?;
-    validate_crc32c_hex(&crc32c)?;
+    let crc32c = parse_crc32c_hex(object.required_string("crc32c")?)?;
 
     Ok(ManifestEntry {
         path: path.to_owned(),
         size,
-        crc32c: crc32c.to_owned(),
+        crc32c,
     })
 }
 
@@ -555,10 +554,12 @@ fn verify_manifest_entry(path: &Path, entry: &ManifestEntry) -> VerifyResult {
     let Ok(checksum) = checksum_file(path) else {
         return VerifyResult::Failed("could not read file".to_owned());
     };
-    let actual = format!("{checksum:08x}");
 
-    if actual != entry.crc32c {
-        VerifyResult::Failed(format!("crc32c expected {} got {actual}", entry.crc32c))
+    if checksum != entry.crc32c {
+        VerifyResult::Failed(format!(
+            "crc32c expected {:08x} got {checksum:08x}",
+            entry.crc32c
+        ))
     } else {
         VerifyResult::Ok
     }
@@ -596,9 +597,13 @@ fn validate_manifest_relative_path(path: &str) -> Result<(), CliError> {
     Ok(())
 }
 
-fn validate_crc32c_hex(value: &str) -> Result<(), CliError> {
+/// Parses a manifest checksum. Hex digits are accepted in either case so that
+/// manifests edited or produced by other tools compare by value, not spelling.
+fn parse_crc32c_hex(value: &str) -> Result<u32, CliError> {
     if value.len() == 8 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        Ok(())
+        u32::from_str_radix(value, 16).map_err(|_| {
+            CliError::manifest_parse("crc32c must be exactly 8 hexadecimal characters")
+        })
     } else {
         Err(CliError::manifest_parse(
             "crc32c must be exactly 8 hexadecimal characters",
@@ -731,7 +736,7 @@ struct ManifestHeader {
 struct ManifestEntry {
     path: String,
     size: u64,
-    crc32c: String,
+    crc32c: u32,
 }
 
 #[derive(Debug)]
@@ -977,6 +982,41 @@ mod tests {
         let error = parse_manifest_entry("{\"path\":\"../x\",\"size\":1,\"crc32c\":\"00000000\"}")
             .unwrap_err();
         assert_eq!(error.exit_code, 2);
+    }
+
+    #[test]
+    fn manifest_crc32c_is_parsed_case_insensitively() {
+        let lower =
+            parse_manifest_entry("{\"path\":\"x\",\"size\":9,\"crc32c\":\"e3069283\"}").unwrap();
+        let upper =
+            parse_manifest_entry("{\"path\":\"x\",\"size\":9,\"crc32c\":\"E3069283\"}").unwrap();
+        assert_eq!(lower.crc32c, 0xe306_9283);
+        assert_eq!(upper.crc32c, 0xe306_9283);
+    }
+
+    #[test]
+    fn manifest_rejects_malformed_crc32c() {
+        for value in ["", "e306928", "e30692830", "+3069283", "e306928g"] {
+            let line = format!("{{\"path\":\"x\",\"size\":9,\"crc32c\":\"{value}\"}}");
+            let error = parse_manifest_entry(&line).unwrap_err();
+            assert_eq!(error.exit_code, 2, "value={value:?}");
+        }
+    }
+
+    #[test]
+    fn manifest_verify_accepts_uppercase_crc32c() {
+        let fixture = TestFixture::new("uppercase-crc32c");
+        let root = fixture.path.join("data");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("vector.txt"), b"123456789").unwrap();
+        let manifest = fixture.path.join("manifest.jsonl");
+
+        create_manifest_for_test(&root, &manifest);
+        let contents = fs::read_to_string(&manifest).unwrap();
+        assert!(contents.contains("e3069283"));
+        fs::write(&manifest, contents.replace("e3069283", "E3069283")).unwrap();
+
+        cmd_manifest_verify(&[manifest.display().to_string()]).unwrap();
     }
 
     #[test]
