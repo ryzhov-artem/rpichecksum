@@ -494,91 +494,96 @@ mod tests {
         }
     }
 
-    #[test]
-    fn x86_sse42_matches_independent_reference_when_available() {
-        if !x86_sse42_runtime_available() {
-            return;
+    /// Every backend this machine can run. Tests iterate these explicitly
+    /// rather than calling `crc32c`, whose backend depends on
+    /// `RPICHECKSUM_BACKEND`, so hardware paths are covered whatever the
+    /// environment of the test run.
+    fn available_backends() -> Vec<Crc32cBackend> {
+        let mut backends = vec![Crc32cBackend::Scalar];
+        if aarch64_crc_runtime_available() {
+            backends.push(Crc32cBackend::Aarch64Crc);
         }
+        if x86_sse42_runtime_available() {
+            backends.push(Crc32cBackend::X86Sse42);
+        }
+        backends
+    }
 
+    #[test]
+    fn detected_hardware_backend_is_exercised() {
+        // Guards against available_backends() silently testing scalar only.
+        let detected = detected_backend();
+        assert!(available_backends().contains(&detected));
+    }
+
+    #[test]
+    fn known_crc32c_vector() {
+        for backend in available_backends() {
+            assert_eq!(
+                crc32c_with_backend(b"123456789", backend),
+                0xe306_9283,
+                "{backend}"
+            );
+            assert_eq!(crc32c_with_backend(b"", backend), 0, "{backend}");
+        }
+    }
+
+    #[test]
+    fn every_backend_matches_independent_reference() {
         let data = deterministic_bytes(4096 + 16);
-        for offset in 0..16 {
-            for len in (0..=257).chain([4095, 4096]) {
-                let slice = &data[offset..offset + len];
+
+        for backend in available_backends() {
+            for len in 0..=4096 {
                 assert_eq!(
-                    crc32c_with_seed_and_backend(0x1234_abcd, slice, Crc32cBackend::X86Sse42),
-                    independent_rust_reference_with_seed(0x1234_abcd, slice),
-                    "offset={offset} len={len}"
+                    crc32c_with_seed_and_backend(0x1234_abcd, &data[..len], backend),
+                    independent_rust_reference_with_seed(0x1234_abcd, &data[..len]),
+                    "{backend} len={len}"
+                );
+            }
+
+            // Kernels load several bytes at a time; cover every alignment.
+            for offset in 1..16 {
+                for len in (0..=64).chain([255, 256, 257, 4095, 4096]) {
+                    let slice = &data[offset..offset + len];
+                    assert_eq!(
+                        crc32c_with_backend(slice, backend),
+                        independent_rust_reference_with_seed(0, slice),
+                        "{backend} offset={offset} len={len}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_backend_chains_seeds_across_any_split() {
+        let data = deterministic_bytes(513);
+        let expected = independent_rust_reference_with_seed(0, &data);
+
+        for backend in available_backends() {
+            for split in 0..=data.len() {
+                let first = crc32c_with_backend(&data[..split], backend);
+                assert_eq!(
+                    crc32c_with_seed_and_backend(first, &data[split..], backend),
+                    expected,
+                    "{backend} split={split}"
                 );
             }
         }
     }
 
     #[test]
-    fn known_crc32c_vector() {
-        assert_eq!(crc32c(b"123456789"), 0xe306_9283);
-    }
-
-    #[test]
-    fn empty_input_is_zero() {
-        assert_eq!(crc32c(b""), 0);
-    }
-
-    #[test]
-    fn incremental_seed_behavior_matches_single_pass() {
-        assert_eq!(
-            crc32c(b"hello rustdb"),
-            crc32c_with_seed(crc32c(b"hello "), b"rustdb")
-        );
-    }
-
-    #[test]
-    fn selected_fixed_inputs_match_scalar_reference() {
-        let inputs: &[&[u8]] = &[
-            b"",
-            b"a",
-            b"abc",
-            b"message digest",
-            b"123456789",
-            b"The quick brown fox jumps over the lazy dog",
-        ];
-
-        for input in inputs {
-            assert_eq!(crc32c(input), crc32c_scalar_reference(input));
-        }
-    }
-
-    #[test]
-    fn public_backend_matches_scalar_reference() {
+    fn public_entry_points_match_reference() {
+        // Whatever backend the environment selects, results must agree.
         let data = deterministic_bytes(8192);
-        assert_eq!(crc32c(&data), crc32c_scalar_reference(&data));
+        assert_eq!(
+            crc32c(&data),
+            independent_rust_reference_with_seed(0, &data)
+        );
         assert_eq!(
             crc32c_with_seed(0x1234_abcd, &data),
-            crc32c_scalar_reference_with_seed(0x1234_abcd, &data)
+            independent_rust_reference_with_seed(0x1234_abcd, &data)
         );
-    }
-
-    #[test]
-    fn lengths_through_4096_match_scalar_reference() {
-        for len in 0..=4096 {
-            let bytes = deterministic_bytes(len);
-            assert_eq!(crc32c(&bytes), crc32c_scalar_reference(&bytes), "len={len}");
-        }
-    }
-
-    #[test]
-    fn unaligned_slices_match_scalar_reference() {
-        let mut bytes = vec![0xa5; 4112];
-        let data = deterministic_bytes(4096);
-        bytes[8..8 + data.len()].copy_from_slice(&data);
-
-        for offset in 1..=7 {
-            let slice = &bytes[offset..offset + 4096];
-            assert_eq!(
-                crc32c(slice),
-                crc32c_scalar_reference(slice),
-                "offset={offset}"
-            );
-        }
     }
 
     #[test]
@@ -597,15 +602,16 @@ mod tests {
     }
 
     #[test]
-    fn explicit_backends_match_scalar_reference() {
+    fn unavailable_backends_fall_back_to_matching_results() {
+        // Requesting a backend this machine lacks must still be correct.
         let data = deterministic_bytes(257);
-        assert_eq!(
-            crc32c_with_backend(&data, Crc32cBackend::Scalar),
-            crc32c_scalar_reference(&data)
-        );
-        assert_eq!(
-            crc32c_with_backend(&data, Crc32cBackend::Aarch64Crc),
-            crc32c_scalar_reference(&data)
-        );
+        let expected = independent_rust_reference_with_seed(0, &data);
+        for backend in [
+            Crc32cBackend::Scalar,
+            Crc32cBackend::Aarch64Crc,
+            Crc32cBackend::X86Sse42,
+        ] {
+            assert_eq!(crc32c_with_backend(&data, backend), expected, "{backend}");
+        }
     }
 }
