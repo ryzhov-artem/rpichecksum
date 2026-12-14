@@ -134,8 +134,7 @@ fn cmd_manifest_verify(args: &[String]) -> Result<(), CliError> {
     let mut missing = 0usize;
 
     for entry in &manifest.entries {
-        let full_path = manifest.root.join(&entry.path);
-        match verify_manifest_entry(&full_path, entry) {
+        match verify_manifest_entry(&manifest.root, entry) {
             VerifyResult::Ok => {
                 ok += 1;
                 println!("OK      {}", entry.path);
@@ -542,7 +541,13 @@ fn parse_manifest_entry(line: &str) -> Result<ManifestEntry, CliError> {
     })
 }
 
-fn verify_manifest_entry(path: &Path, entry: &ManifestEntry) -> VerifyResult {
+fn verify_manifest_entry(root: &Path, entry: &ManifestEntry) -> VerifyResult {
+    let relative = Path::new(&entry.path);
+    if let Some(result) = check_manifest_parent_directories(root, relative) {
+        return result;
+    }
+
+    let path = &root.join(relative);
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == ErrorKind::NotFound => return VerifyResult::Missing,
@@ -575,6 +580,41 @@ fn verify_manifest_entry(path: &Path, entry: &ManifestEntry) -> VerifyResult {
     } else {
         VerifyResult::Ok
     }
+}
+
+/// Rejects entries whose directories below the root are symlinks or are not
+/// directories. Manifest creation never descends through symlinks, so verify
+/// must not follow one to a file outside the recorded tree.
+fn check_manifest_parent_directories(root: &Path, relative: &Path) -> Option<VerifyResult> {
+    let parent = relative.parent()?;
+    let mut current = root.to_path_buf();
+
+    for component in parent.components() {
+        current.push(component);
+        let metadata = match fs::symlink_metadata(&current) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Some(VerifyResult::Missing);
+            }
+            Err(error) => {
+                return Some(VerifyResult::Failed(format!("metadata error: {error}")));
+            }
+        };
+        let directory = current.strip_prefix(root).unwrap_or(&current).display();
+
+        if metadata.file_type().is_symlink() {
+            return Some(VerifyResult::Failed(format!(
+                "parent directory is a symlink: {directory}"
+            )));
+        }
+        if !metadata.is_dir() {
+            return Some(VerifyResult::Failed(format!(
+                "parent is not a directory: {directory}"
+            )));
+        }
+    }
+
+    None
 }
 
 fn validate_manifest_relative_path(path: &str) -> Result<(), CliError> {
@@ -1142,6 +1182,74 @@ mod tests {
         let error = cmd_manifest_verify(&[manifest.display().to_string()]).unwrap_err();
 
         assert_eq!(error.exit_code, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_verify_rejects_symlinked_parent_directory() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = TestFixture::new("symlinked-parent");
+        let root = fixture.path.join("data");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub/item.txt"), b"stable").unwrap();
+        let manifest = fixture.path.join("manifest.jsonl");
+        create_manifest_for_test(&root, &manifest);
+
+        // Replace the directory with a symlink to an identical copy elsewhere:
+        // the checksum would match, so only the traversal check can catch it.
+        let outside = fixture.path.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("item.txt"), b"stable").unwrap();
+        fs::remove_dir_all(root.join("sub")).unwrap();
+        symlink(&outside, root.join("sub")).unwrap();
+
+        let manifest = read_manifest(&manifest).unwrap();
+        match verify_manifest_entry(&manifest.root, &manifest.entries[0]) {
+            VerifyResult::Failed(reason) => {
+                assert_eq!(reason, "parent directory is a symlink: sub");
+            }
+            other => panic!("expected failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn manifest_verify_reports_non_directory_parent() {
+        let fixture = TestFixture::new("file-parent");
+        let root = fixture.path.join("data");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub/item.txt"), b"stable").unwrap();
+        let manifest = fixture.path.join("manifest.jsonl");
+        create_manifest_for_test(&root, &manifest);
+
+        fs::remove_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub"), b"not a directory").unwrap();
+
+        let manifest = read_manifest(&manifest).unwrap();
+        match verify_manifest_entry(&manifest.root, &manifest.entries[0]) {
+            VerifyResult::Failed(reason) => {
+                assert_eq!(reason, "parent is not a directory: sub");
+            }
+            other => panic!("expected failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn manifest_verify_reports_missing_parent_directory_as_missing() {
+        let fixture = TestFixture::new("missing-parent");
+        let root = fixture.path.join("data");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub/item.txt"), b"stable").unwrap();
+        let manifest = fixture.path.join("manifest.jsonl");
+        create_manifest_for_test(&root, &manifest);
+
+        fs::remove_dir_all(root.join("sub")).unwrap();
+
+        let manifest = read_manifest(&manifest).unwrap();
+        assert!(matches!(
+            verify_manifest_entry(&manifest.root, &manifest.entries[0]),
+            VerifyResult::Missing
+        ));
     }
 
     #[cfg(unix)]
