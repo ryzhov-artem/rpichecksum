@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: Native tests (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup toolchain install --no-self-update
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Run tests
+        run: cargo test --locked --workspace --all-targets
+      - name: Install the AArch64 musl toolchain
+        if: runner.arch == 'ARM64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools binutils file
+          rustup target add aarch64-unknown-linux-musl
+          cargo fetch --locked --target aarch64-unknown-linux-musl
+      - name: Build, inspect and test the OpenWrt binary
+        if: runner.arch == 'ARM64'
+        shell: bash
+        run: |
+          output=$(mktemp -d "$RUNNER_TEMP/rpichecksum-openwrt.XXXXXX")
+          # build-openwrt.sh runs inspect-openwrt-binary.sh before returning.
+          scripts/build-openwrt.sh --ref HEAD --output-root "$output"
+          shopt -s nullglob
+          binaries=("$output"/aarch64-unknown-linux-musl/cm4-aarch64-crc/*/*/rpichecksum)
+          [[ ${#binaries[@]} == 1 ]]
+          scripts/test-release-cli.sh "${binaries[0]}"
