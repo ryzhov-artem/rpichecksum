@@ -17,18 +17,38 @@
 //!
 //! Rust owns everything else: safe slice-based APIs, feature detection,
 //! backend selection, and tests against an independent Rust reference.
+//!
+//! # Incremental checksums
+//!
+//! The `seed` taken by the `*_with_seed` functions is the CRC32C returned for
+//! the preceding data, not a raw register value. Pass `0` for the first chunk
+//! and each result as the seed for the next:
+//!
+//! ```
+//! use rpichecksum_core::{crc32c, crc32c_with_seed};
+//!
+//! let first = crc32c(b"hello ");
+//! assert_eq!(crc32c_with_seed(first, b"world"), crc32c(b"hello world"));
+//! ```
 
 use std::ffi::OsStr;
 use std::sync::OnceLock;
 
+/// An implementation of CRC32C. Every backend produces identical results.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Crc32cBackend {
+    /// Portable slicing-by-8 implementation, available everywhere.
     Scalar,
+    /// AArch64 CRC extension instructions (`crc32c*`).
     Aarch64Crc,
+    /// x86_64 SSE4.2 `crc32` instruction.
     X86Sse42,
 }
 
 impl Crc32cBackend {
+    /// Returns the backend's name as accepted by `RPICHECKSUM_BACKEND`, such
+    /// as `aarch64-crc`.
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Scalar => "scalar",
@@ -57,6 +77,8 @@ impl BackendOverride {
     }
 }
 
+/// Environment variable that overrides automatic backend selection. It
+/// accepts `auto`, `scalar`, `aarch64-crc`, or `x86-sse42`; see [`backend`].
 pub const BACKEND_ENV: &str = "RPICHECKSUM_BACKEND";
 
 extern "C" {
@@ -73,18 +95,29 @@ extern "C" {
     fn rpichecksum_crc32c_x86_sse42(seed: u32, data: *const u8, len: usize) -> u32;
 }
 
+/// Computes the CRC32C of `bytes` with the selected [`backend`].
+#[must_use]
 pub fn crc32c(bytes: &[u8]) -> u32 {
     crc32c_with_seed(0, bytes)
 }
 
+/// Continues a CRC32C over `bytes`, where `seed` is the CRC32C of all
+/// preceding data (`0` to start). See [Incremental checksums](crate#incremental-checksums).
+#[must_use]
 pub fn crc32c_with_seed(seed: u32, bytes: &[u8]) -> u32 {
     crc32c_with_seed_and_backend(seed, bytes, backend())
 }
 
+/// Computes the CRC32C of `bytes` with an explicit backend. A backend that
+/// is unavailable on this CPU or build falls back to [`Crc32cBackend::Scalar`].
+#[must_use]
 pub fn crc32c_with_backend(bytes: &[u8], backend: Crc32cBackend) -> u32 {
     crc32c_with_seed_and_backend(0, bytes, backend)
 }
 
+/// Continues a CRC32C from `seed` (the CRC32C of the preceding data) with an
+/// explicit backend, falling back to scalar if it is unavailable.
+#[must_use]
 pub fn crc32c_with_seed_and_backend(seed: u32, bytes: &[u8], backend: Crc32cBackend) -> u32 {
     match backend {
         Crc32cBackend::Scalar => crc32c_scalar_reference_with_seed(seed, bytes),
@@ -99,10 +132,16 @@ pub fn crc32c_with_seed_and_backend(seed: u32, bytes: &[u8], backend: Crc32cBack
     }
 }
 
+/// Computes the CRC32C of `bytes` with the portable implementation,
+/// regardless of CPU features or `RPICHECKSUM_BACKEND`.
+#[must_use]
 pub fn crc32c_scalar_reference(bytes: &[u8]) -> u32 {
     crc32c_scalar_reference_with_seed(0, bytes)
 }
 
+/// Continues a CRC32C from `seed` (the CRC32C of the preceding data) with the
+/// portable implementation.
+#[must_use]
 pub fn crc32c_scalar_reference_with_seed(seed: u32, bytes: &[u8]) -> u32 {
     // SAFETY: the pointer and length come from a valid slice that outlives
     // the call, and the C function only reads `len` bytes from it. The
@@ -116,6 +155,7 @@ pub fn crc32c_scalar_reference_with_seed(seed: u32, bytes: &[u8]) -> u32 {
 /// once per process: callers checksum data in chunks, and reading the
 /// environment on every chunk is measurable overhead. Changing the variable
 /// after the first call therefore has no effect.
+#[must_use]
 pub fn backend() -> Crc32cBackend {
     static BACKEND: OnceLock<Crc32cBackend> = OnceLock::new();
     *BACKEND.get_or_init(|| {
@@ -144,6 +184,9 @@ fn select_backend(
     }
 }
 
+/// Returns the fastest backend available on this CPU and build, ignoring
+/// `RPICHECKSUM_BACKEND`.
+#[must_use]
 pub fn detected_backend() -> Crc32cBackend {
     select_backend(
         BackendOverride::Auto,
@@ -152,6 +195,9 @@ pub fn detected_backend() -> Crc32cBackend {
     )
 }
 
+/// Returns the backend requested through `RPICHECKSUM_BACKEND`, as its
+/// name; `auto` when the variable is unset or unsupported.
+#[must_use]
 pub fn environment_override() -> &'static str {
     backend_override().as_str()
 }
@@ -181,48 +227,74 @@ fn crc32c_x86_sse42_with_seed(_seed: u32, _bytes: &[u8]) -> u32 {
     unreachable!("x86_64 SSE4.2 backend is not compiled")
 }
 
+/// Reports whether the SSE4.2 backend is both compiled in and supported by
+/// this CPU.
+#[must_use]
 pub fn x86_sse42_runtime_available() -> bool {
     x86_sse42_compiled() && x86_sse42_detected()
 }
 
+/// Reports whether this build includes the SSE4.2 backend.
+#[must_use]
 pub fn x86_sse42_compiled() -> bool {
     cfg!(rpichecksum_x86_sse42_c)
 }
 
+/// Reports whether this CPU supports SSE4.2; always `false` off x86_64.
 #[cfg(target_arch = "x86_64")]
+#[must_use]
 pub fn x86_sse42_detected() -> bool {
     std::arch::is_x86_feature_detected!("sse4.2")
 }
 
+/// Reports whether this CPU supports SSE4.2; always `false` off x86_64.
 #[cfg(not(target_arch = "x86_64"))]
+#[must_use]
 pub fn x86_sse42_detected() -> bool {
     false
 }
 
+/// Reports whether the AArch64 CRC backend is both compiled in and supported
+/// by this CPU.
+#[must_use]
 pub fn aarch64_crc_runtime_available() -> bool {
     aarch64_crc_compiled() && aarch64_crc_detected()
 }
 
+/// Reports whether this build includes the AArch64 CRC backend.
+#[must_use]
 pub fn aarch64_crc_compiled() -> bool {
     cfg!(rpichecksum_aarch64_crc_c)
 }
 
+/// Reports whether this CPU has the AArch64 CRC extension; always `false`
+/// off AArch64.
 #[cfg(target_arch = "aarch64")]
+#[must_use]
 pub fn aarch64_crc_detected() -> bool {
     std::arch::is_aarch64_feature_detected!("crc")
 }
 
+/// Reports whether this CPU has the AArch64 CRC extension; always `false`
+/// off AArch64.
 #[cfg(not(target_arch = "aarch64"))]
+#[must_use]
 pub fn aarch64_crc_detected() -> bool {
     false
 }
 
+/// Reports whether this CPU has AArch64 PMULL. Informational only: no
+/// backend uses PMULL yet.
 #[cfg(target_arch = "aarch64")]
+#[must_use]
 pub fn aarch64_pmull_detected() -> bool {
     std::arch::is_aarch64_feature_detected!("pmull")
 }
 
+/// Reports whether this CPU has AArch64 PMULL. Informational only: no
+/// backend uses PMULL yet.
 #[cfg(not(target_arch = "aarch64"))]
+#[must_use]
 pub fn aarch64_pmull_detected() -> bool {
     false
 }

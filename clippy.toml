@@ -1,0 +1,2 @@
+# Architecture names read as prose in this project, not as code identifiers.
+doc-valid-idents = ["AArch64", "x86_64", "SSE4.2", ".."]

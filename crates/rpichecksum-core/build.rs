@@ -11,8 +11,8 @@ const CRC32C_POLY: u32 = 0x82f6_3b78;
 /// `OUT_DIR/crc32c_table.h`, so the source tree carries no generated data.
 fn write_crc32c_table(out_dir: &Path) {
     let mut table = [[0u32; 256]; 8];
-    for (byte, entry) in table[0].iter_mut().enumerate() {
-        let mut crc = byte as u32;
+    for (byte, entry) in (0u32..).zip(table[0].iter_mut()) {
+        let mut crc = byte;
         for _ in 0..8 {
             crc = (crc >> 1) ^ (CRC32C_POLY & 0u32.wrapping_sub(crc & 1));
         }
@@ -85,7 +85,7 @@ fn main() {
         match build.try_compile("rpichecksum_crc32c_x86_sse42") {
             Ok(()) => println!("cargo:rustc-cfg=rpichecksum_x86_sse42_c"),
             Err(error) => {
-                println!("cargo:warning=x86_64 SSE4.2 CRC32C C backend disabled: {error}")
+                println!("cargo:warning=x86_64 SSE4.2 CRC32C C backend disabled: {error}");
             }
         }
     }
