@@ -18,6 +18,7 @@
 //! Rust owns everything else: safe slice-based APIs, feature detection,
 //! backend selection, and tests against an independent Rust reference.
 
+use std::ffi::OsStr;
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -226,15 +227,37 @@ pub fn aarch64_pmull_detected() -> bool {
     false
 }
 
-/// Reads `RPICHECKSUM_BACKEND` once per process; see [`backend`].
+/// Returns the unsupported environment value, if one was explicitly supplied.
+///
+/// Library callers retain the historical automatic fallback, while the CLI
+/// uses this diagnostic to reject misspelled or unavailable backend names
+/// instead of silently presenting them as `auto`. A value that is not valid
+/// UTF-8 is unsupported too and is returned lossily converted.
+#[must_use]
+pub fn unsupported_backend_override() -> Option<String> {
+    classify_backend_env(std::env::var_os(BACKEND_ENV).as_deref()).err()
+}
+
+/// Reads `RPICHECKSUM_BACKEND` once per process; see [`backend`]. Unsupported
+/// values fall back to `auto`.
 fn backend_override() -> BackendOverride {
     static OVERRIDE: OnceLock<BackendOverride> = OnceLock::new();
     *OVERRIDE.get_or_init(|| {
-        std::env::var(BACKEND_ENV)
-            .ok()
-            .and_then(|value| parse_backend_override(&value))
+        classify_backend_env(std::env::var_os(BACKEND_ENV).as_deref())
             .unwrap_or(BackendOverride::Auto)
     })
+}
+
+/// Interprets a raw `RPICHECKSUM_BACKEND` value. `var_os` is used rather
+/// than `var` so a non-UTF-8 value is reported instead of looking unset.
+fn classify_backend_env(value: Option<&OsStr>) -> Result<BackendOverride, String> {
+    let Some(value) = value else {
+        return Ok(BackendOverride::Auto);
+    };
+    value
+        .to_str()
+        .and_then(parse_backend_override)
+        .ok_or_else(|| value.to_string_lossy().into_owned())
 }
 
 fn parse_backend_override(value: &str) -> Option<BackendOverride> {
@@ -314,6 +337,36 @@ mod tests {
         assert_eq!(
             select_backend(Request::X86Sse42, true, false),
             Selected::Scalar
+        );
+    }
+
+    #[test]
+    fn backend_env_classification() {
+        assert_eq!(classify_backend_env(None), Ok(BackendOverride::Auto));
+        assert_eq!(
+            classify_backend_env(Some(OsStr::new(" Scalar "))),
+            Ok(BackendOverride::Scalar)
+        );
+        assert_eq!(
+            classify_backend_env(Some(OsStr::new("x86-sse42"))),
+            Ok(BackendOverride::X86Sse42)
+        );
+        assert_eq!(
+            classify_backend_env(Some(OsStr::new("hardware"))),
+            Err("hardware".to_owned())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_backend_env_is_unsupported() {
+        use std::os::unix::ffi::OsStrExt;
+
+        // "scalar" followed by an invalid UTF-8 byte must not become auto.
+        let value = OsStr::from_bytes(b"scalar\xff");
+        assert_eq!(
+            classify_backend_env(Some(value)),
+            Err("scalar\u{fffd}".to_owned())
         );
     }
 

@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use rpichecksum_core::{
     aarch64_crc_detected, aarch64_pmull_detected, backend, crc32c_with_seed,
-    crc32c_with_seed_and_backend, detected_backend, environment_override, x86_sse42_detected,
-    Crc32cBackend,
+    crc32c_with_seed_and_backend, detected_backend, environment_override,
+    unsupported_backend_override, x86_sse42_detected, Crc32cBackend, BACKEND_ENV,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -60,6 +60,15 @@ fn run() -> Result<(), CliError> {
         return Err(CliError::usage("missing command"));
     };
     let args: Vec<String> = args.collect();
+
+    if !matches!(command.as_str(), "-h" | "--help" | "help") {
+        if let Some(value) = unsupported_backend_override() {
+            return Err(CliError::usage(format!(
+                "unsupported {BACKEND_ENV} value {value:?}; \
+                 expected auto, scalar, aarch64-crc, or x86-sse42"
+            )));
+        }
+    }
 
     match command.as_str() {
         "info" => {
