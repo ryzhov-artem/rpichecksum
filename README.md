@@ -82,7 +82,8 @@ rpichecksum manifest verify data.rpichecksum.jsonl --root /mnt/backup/data
 ```
 
 Also report files added since the manifest was created, as `EXTRA` lines that
-fail verification:
+fail verification. A directory that cannot be read is reported as `FAILED` and
+counted as `unreadable`, since it may hide extra files, and the walk continues:
 
 ```sh
 rpichecksum manifest verify data.rpichecksum.jsonl --strict

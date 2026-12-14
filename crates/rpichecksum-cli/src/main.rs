@@ -188,16 +188,24 @@ fn cmd_manifest_verify(args: &[String]) -> Result<(), CliError> {
     }
 
     let mut extra = 0usize;
+    let mut unreadable = 0usize;
     if verify.strict {
-        for path in find_extra_files(&manifest.root, &manifest.entries)? {
+        let found = find_extra_files(&manifest.root, &manifest.entries);
+        for (path, reason) in &found.unreadable {
+            unreadable += 1;
+            let reason = format!("cannot check for extra files: {reason}");
+            outln!("{}", format_status_line("FAILED", path, Some(&reason)));
+        }
+        for path in &found.extra {
             extra += 1;
-            outln!("{}", format_status_line("EXTRA", &path, None));
+            outln!("{}", format_status_line("EXTRA", path, None));
         }
     }
 
     if verify.strict {
         outln!(
-            "summary: ok={ok} failed={failed} missing={missing} extra={extra} total={}",
+            "summary: ok={ok} failed={failed} missing={missing} extra={extra} \
+             unreadable={unreadable} total={}",
             manifest.entries.len()
         );
     } else {
@@ -207,7 +215,8 @@ fn cmd_manifest_verify(args: &[String]) -> Result<(), CliError> {
         );
     }
 
-    if failed == 0 && missing == 0 && extra == 0 {
+    // Under --strict, a path that could not be walked may hide extra files.
+    if failed == 0 && missing == 0 && extra == 0 && unreadable == 0 {
         Ok(())
     } else {
         Err(CliError::quiet(1))
@@ -252,13 +261,31 @@ fn parse_manifest_verify_args(args: &[String]) -> Result<VerifyArgs, CliError> {
 
 /// Lists regular files under `root` that the manifest does not mention,
 /// sorted by path. Symlinks are skipped, exactly as `manifest create` does.
-fn find_extra_files(root: &Path, entries: &[ManifestEntry]) -> Result<Vec<String>, CliError> {
+///
+/// Paths that cannot be read are collected rather than ending the walk, so
+/// one unreadable directory does not hide extra files elsewhere in the tree.
+fn find_extra_files(root: &Path, entries: &[ManifestEntry]) -> ExtraFiles {
     let recorded: HashSet<PathBuf> = entries
         .iter()
         .map(|entry| normalized_manifest_path(&entry.path))
         .collect();
+    let relative_label = |path: &Path| match path.strip_prefix(root) {
+        Ok(relative) if relative.as_os_str().is_empty() => ".".to_owned(),
+        Ok(relative) => relative.to_string_lossy().into_owned(),
+        Err(_) => path.to_string_lossy().into_owned(),
+    };
+
     let mut files = Vec::new();
-    collect_regular_files(root, &mut files)?;
+    let mut unreadable = Vec::new();
+    // The callback never stops the walk, so the result is always Ok.
+    let _ = walk_regular_files(root, &mut files, &mut |path, source| {
+        // A file removed while walking is not extra; listed ones are
+        // already reported MISSING by the entry checks.
+        if source.kind() != ErrorKind::NotFound {
+            unreadable.push((relative_label(path), source.to_string()));
+        }
+        Ok(())
+    });
 
     let mut extra: Vec<String> = files
         .iter()
@@ -267,8 +294,9 @@ fn find_extra_files(root: &Path, entries: &[ManifestEntry]) -> Result<Vec<String
         .map(|relative| relative.to_string_lossy().into_owned())
         .collect();
     extra.sort();
+    unreadable.sort();
 
-    Ok(extra)
+    ExtraFiles { extra, unreadable }
 }
 
 /// Resolves a `--root` override the same way `manifest create` resolves its
@@ -531,28 +559,50 @@ fn collect_manifest_entries(root: &Path) -> Result<Vec<ManifestEntry>, CliError>
     Ok(entries)
 }
 
-/// Collects regular files below `current` in directory order; the caller
-/// sorts the resulting manifest entries once by their UTF-8 path.
+/// Collects regular files below `current` in directory order, failing on the
+/// first unreadable path so that a manifest is never silently incomplete. The
+/// caller sorts the resulting manifest entries once by their UTF-8 path.
 fn collect_regular_files(current: &Path, files: &mut Vec<PathBuf>) -> Result<(), CliError> {
+    walk_regular_files(current, files, &mut |path, source| {
+        Err(CliError::runtime(format!("{}: {source}", path.display())))
+    })
+}
+
+/// Walks `current` like [`collect_regular_files`], skipping symlinks, but
+/// hands each I/O error to `on_error`: returning `Ok` skips the unreadable
+/// path and continues, returning `Err` stops the walk.
+fn walk_regular_files(
+    current: &Path,
+    files: &mut Vec<PathBuf>,
+    on_error: &mut dyn FnMut(&Path, io::Error) -> Result<(), CliError>,
+) -> Result<(), CliError> {
+    let entries = match fs::read_dir(current) {
+        Ok(entries) => entries,
+        Err(source) => return on_error(current, source),
+    };
     let mut children = Vec::new();
-    for entry in fs::read_dir(current)
-        .map_err(|source| CliError::runtime(format!("{}: {source}", current.display())))?
-    {
-        let entry = entry
-            .map_err(|source| CliError::runtime(format!("{}: {source}", current.display())))?;
-        children.push(entry.path());
+    for entry in entries {
+        match entry {
+            Ok(entry) => children.push(entry.path()),
+            Err(source) => on_error(current, source)?,
+        }
     }
 
     for path in children {
-        let metadata = fs::symlink_metadata(&path)
-            .map_err(|source| CliError::runtime(format!("{}: {source}", path.display())))?;
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(source) => {
+                on_error(&path, source)?;
+                continue;
+            }
+        };
         let file_type = metadata.file_type();
 
         if file_type.is_symlink() {
             continue;
         }
         if file_type.is_dir() {
-            collect_regular_files(&path, files)?;
+            walk_regular_files(&path, files, on_error)?;
         } else if file_type.is_file() {
             files.push(path);
         }
@@ -1051,6 +1101,13 @@ enum VerifyResult {
     Ok,
     Missing,
     Failed(String),
+}
+
+#[derive(Debug)]
+struct ExtraFiles {
+    extra: Vec<String>,
+    /// Paths the strict walk could not read, with the reason.
+    unreadable: Vec<(String, String)>,
 }
 
 #[derive(Debug)]
@@ -1762,10 +1819,9 @@ mod tests {
         fs::write(root.join("sub/new.txt"), b"added").unwrap();
         fs::write(root.join("a.txt"), b"added").unwrap();
         let manifest = read_manifest(&manifest_path).unwrap();
-        assert_eq!(
-            find_extra_files(&manifest.root, &manifest.entries).unwrap(),
-            ["a.txt", "sub/new.txt"]
-        );
+        let found = find_extra_files(&manifest.root, &manifest.entries);
+        assert_eq!(found.extra, ["a.txt", "sub/new.txt"]);
+        assert!(found.unreadable.is_empty());
 
         // Extra files fail only in strict mode.
         cmd_manifest_verify(std::slice::from_ref(&manifest_arg)).unwrap();
@@ -1787,8 +1843,52 @@ mod tests {
         symlink(root.join("item.txt"), root.join("link.txt")).unwrap();
         let manifest = read_manifest(&manifest_path).unwrap();
         assert!(find_extra_files(&manifest.root, &manifest.entries)
-            .unwrap()
+            .extra
             .is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_verify_strict_continues_past_unreadable_directories() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = TestFixture::new("strict-unreadable");
+        let root = fixture.path.join("data");
+        fs::create_dir_all(root.join("locked")).unwrap();
+        fs::write(root.join("item.txt"), b"stable").unwrap();
+        let manifest_path = fixture.path.join("manifest.jsonl");
+        create_manifest_for_test(&root, &manifest_path);
+        fs::write(root.join("new.txt"), b"added").unwrap();
+
+        let locked = root.join("locked");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(&locked).is_ok() {
+            // Running as root: permissions do not restrict reads.
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+
+        let manifest = read_manifest(&manifest_path).unwrap();
+        let found = find_extra_files(&manifest.root, &manifest.entries);
+        let strict = [manifest_path.display().to_string(), "--strict".to_owned()];
+        let strict_error = cmd_manifest_verify(&strict).unwrap_err();
+        let create_error = cmd_manifest_create(&[
+            root.display().to_string(),
+            "--output".to_owned(),
+            fixture.path.join("other.jsonl").display().to_string(),
+        ])
+        .unwrap_err();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // The walk reported the locked directory and still found new.txt.
+        assert_eq!(found.extra, ["new.txt"]);
+        assert_eq!(found.unreadable.len(), 1);
+        assert_eq!(found.unreadable[0].0, "locked");
+        assert!(found.unreadable[0].1.contains("Permission denied"));
+        assert_eq!(strict_error.exit_code, 1);
+        // Creation still refuses to write a manifest missing a subtree.
+        assert_eq!(create_error.exit_code, 1);
+        assert!(create_error.message.contains("locked"));
     }
 
     #[test]
