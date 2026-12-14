@@ -15,13 +15,28 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const BUFFER_SIZE: usize = 1024 * 1024;
 const MANIFEST_FORMAT: &str = "rpichecksum-manifest-v1";
 const MANIFEST_ALGORITHM: &str = "crc32c";
+/// Exit status of a process terminated by SIGPIPE (128 + 13), used when stdout
+/// is closed early so pipelines observe the same result as with coreutils.
+const BROKEN_PIPE_EXIT_CODE: i32 = 141;
+
+/// Writes a line to stdout and returns early with a [`CliError`] on failure.
+///
+/// Rust ignores SIGPIPE, so `println!` panics when the reader of a pipe exits
+/// (for example `rpichecksum crc32c * | head -1`). Propagating the error lets
+/// a closed pipe end the program quietly instead.
+macro_rules! outln {
+    ($($arg:tt)*) => {
+        writeln!(io::stdout().lock(), $($arg)*).map_err(CliError::stdout)?
+    };
+}
 
 fn main() {
     let code = match run() {
         Ok(()) => 0,
         Err(error) => {
             if !error.message.is_empty() {
-                eprintln!("{error}");
+                // Ignore failures: there is nowhere left to report them.
+                let _ = writeln!(io::stderr(), "{error}");
             }
             error.exit_code
         }
@@ -40,29 +55,26 @@ fn run() -> Result<(), CliError> {
     match command.as_str() {
         "info" => {
             require_no_extra_args(&args, "info")?;
-            cmd_info();
-            Ok(())
+            cmd_info()
         }
         "crc32c" => cmd_crc32c(&args),
         "manifest" => cmd_manifest(&args),
         "bench" => cmd_bench(&args),
-        "-h" | "--help" | "help" => {
-            print_usage();
-            Ok(())
-        }
+        "-h" | "--help" | "help" => print_usage(),
         other => Err(CliError::usage(format!("unknown command: {other}"))),
     }
 }
 
-fn cmd_info() {
-    println!("rpichecksum {VERSION}");
-    println!("arch: {}", env::consts::ARCH);
-    println!("crc32c_backend: {:?}", backend());
-    println!("backend_override: {}", environment_override());
-    println!("aarch64_crc: {}", yes_no(aarch64_crc_detected()));
-    println!("aarch64_pmull: {}", yes_no(aarch64_pmull_detected()));
-    println!("deb_arch: {}", deb_arch());
-    println!("note: v0.1 uses CRC hardware, not PMULL");
+fn cmd_info() -> Result<(), CliError> {
+    outln!("rpichecksum {VERSION}");
+    outln!("arch: {}", env::consts::ARCH);
+    outln!("crc32c_backend: {:?}", backend());
+    outln!("backend_override: {}", environment_override());
+    outln!("aarch64_crc: {}", yes_no(aarch64_crc_detected()));
+    outln!("aarch64_pmull: {}", yes_no(aarch64_pmull_detected()));
+    outln!("deb_arch: {}", deb_arch());
+    outln!("note: v0.1 uses CRC hardware, not PMULL");
+    Ok(())
 }
 
 fn cmd_crc32c(args: &[String]) -> Result<(), CliError> {
@@ -77,7 +89,7 @@ fn cmd_crc32c(args: &[String]) -> Result<(), CliError> {
             checksum_file(Path::new(arg))?
         };
 
-        println!("{}", format_checksum_line(checksum, arg));
+        outln!("{}", format_checksum_line(checksum, arg));
     }
 
     Ok(())
@@ -137,20 +149,20 @@ fn cmd_manifest_verify(args: &[String]) -> Result<(), CliError> {
         match verify_manifest_entry(&manifest.root, entry) {
             VerifyResult::Ok => {
                 ok += 1;
-                println!("OK      {}", entry.path);
+                outln!("OK      {}", entry.path);
             }
             VerifyResult::Missing => {
                 missing += 1;
-                println!("MISSING {}", entry.path);
+                outln!("MISSING {}", entry.path);
             }
             VerifyResult::Failed(reason) => {
                 failed += 1;
-                println!("FAILED  {}  {reason}", entry.path);
+                outln!("FAILED  {}  {reason}", entry.path);
             }
         }
     }
 
-    println!(
+    outln!(
         "summary: ok={ok} failed={failed} missing={missing} total={}",
         manifest.entries.len()
     );
@@ -169,19 +181,19 @@ fn cmd_bench(args: &[String]) -> Result<(), CliError> {
         let auto = run_bench_case("auto", detected_backend(), &buffer, bench.iterations);
         let scalar = run_bench_case("scalar", Crc32cBackend::Scalar, &buffer, bench.iterations);
 
-        print_bench_result(&auto);
-        println!();
-        print_bench_result(&scalar);
+        print_bench_result(&auto)?;
+        outln!();
+        print_bench_result(&scalar)?;
         if scalar.throughput_mib_s > 0.0 {
-            println!();
-            println!(
+            outln!();
+            outln!(
                 "speedup_auto_vs_scalar: {:.3}",
                 auto.throughput_mib_s / scalar.throughput_mib_s
             );
         }
     } else {
         let result = run_bench_case("configured", backend(), &buffer, bench.iterations);
-        print_bench_result(&result);
+        print_bench_result(&result)?;
     }
 
     Ok(())
@@ -257,15 +269,16 @@ fn run_bench_case(
     }
 }
 
-fn print_bench_result(result: &BenchResult) {
-    println!("case: {}", result.label);
-    println!("backend: {:?}", result.backend);
-    println!("backend_name: {}", result.backend.as_str());
-    println!("size: {}", result.size);
-    println!("iterations: {}", result.iterations);
-    println!("checksum: {:08x}", result.checksum);
-    println!("elapsed_ms: {:.3}", result.elapsed_ms);
-    println!("throughput_mib_s: {:.3}", result.throughput_mib_s);
+fn print_bench_result(result: &BenchResult) -> Result<(), CliError> {
+    outln!("case: {}", result.label);
+    outln!("backend: {:?}", result.backend);
+    outln!("backend_name: {}", result.backend.as_str());
+    outln!("size: {}", result.size);
+    outln!("iterations: {}", result.iterations);
+    outln!("checksum: {:08x}", result.checksum);
+    outln!("elapsed_ms: {:.3}", result.elapsed_ms);
+    outln!("throughput_mib_s: {:.3}", result.throughput_mib_s);
+    Ok(())
 }
 
 fn deterministic_buffer(size: usize) -> Result<Vec<u8>, CliError> {
@@ -746,14 +759,15 @@ fn deb_arch() -> &'static str {
     }
 }
 
-fn print_usage() {
-    println!("Usage:");
-    println!("  rpichecksum info");
-    println!("  rpichecksum crc32c FILE...");
-    println!("  rpichecksum crc32c -");
-    println!("  rpichecksum manifest create PATH --output FILE");
-    println!("  rpichecksum manifest verify FILE");
-    println!("  rpichecksum bench --size BYTES --iterations N [--compare]");
+fn print_usage() -> Result<(), CliError> {
+    outln!("Usage:");
+    outln!("  rpichecksum info");
+    outln!("  rpichecksum crc32c FILE...");
+    outln!("  rpichecksum crc32c -");
+    outln!("  rpichecksum manifest create PATH --output FILE");
+    outln!("  rpichecksum manifest verify FILE");
+    outln!("  rpichecksum bench --size BYTES --iterations N [--compare]");
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -781,6 +795,14 @@ impl CliError {
         Self {
             exit_code: 2,
             message: message.into(),
+        }
+    }
+
+    fn stdout(error: io::Error) -> Self {
+        if error.kind() == ErrorKind::BrokenPipe {
+            Self::quiet(BROKEN_PIPE_EXIT_CODE)
+        } else {
+            Self::runtime(format!("write to stdout failed: {error}"))
         }
     }
 
@@ -1156,6 +1178,20 @@ mod tests {
             format_checksum_line(0xc1d0_4330, "a\\b\rc"),
             "\\c1d04330  a\\\\b\\rc"
         );
+    }
+
+    #[test]
+    fn stdout_broken_pipe_exits_quietly() {
+        let error = CliError::stdout(io::Error::from(ErrorKind::BrokenPipe));
+        assert_eq!(error.exit_code, BROKEN_PIPE_EXIT_CODE);
+        assert!(error.message.is_empty());
+    }
+
+    #[test]
+    fn stdout_other_write_errors_are_reported() {
+        let error = CliError::stdout(io::Error::from(ErrorKind::StorageFull));
+        assert_eq!(error.exit_code, 1);
+        assert!(error.message.starts_with("write to stdout failed:"));
     }
 
     #[test]
