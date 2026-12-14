@@ -58,6 +58,13 @@ impl Crc32cBackend {
     }
 }
 
+impl std::fmt::Display for Crc32cBackend {
+    /// Formats the backend as its [`as_str`](Self::as_str) name.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum BackendOverride {
     Auto,
@@ -440,6 +447,18 @@ mod tests {
             classify_backend_env(Some(value)),
             Err("scalar\u{fffd}".to_owned())
         );
+    }
+
+    #[test]
+    fn backend_display_matches_environment_names() {
+        for backend in [
+            Crc32cBackend::Scalar,
+            Crc32cBackend::Aarch64Crc,
+            Crc32cBackend::X86Sse42,
+        ] {
+            assert_eq!(backend.to_string(), backend.as_str());
+            assert!(parse_backend_override(backend.as_str()).is_some());
+        }
     }
 
     #[test]

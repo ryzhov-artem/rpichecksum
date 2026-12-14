@@ -19,13 +19,13 @@ HMAC-SHA256 or BLAKE3 keyed mode is planned for v0.2.
 
 The core Rust API accepts safe `&[u8]` inputs and dispatches at runtime:
 
-- `Aarch64Crc` on AArch64 Linux when the C backend was compiled and the CPU
+- `aarch64-crc` on AArch64 Linux when the C backend was compiled and the CPU
   reports the `crc` feature.
-- `X86Sse42` on x86_64 when the C backend was compiled and the CPU reports
+- `x86-sse42` on x86_64 when the C backend was compiled and the CPU reports
   SSE4.2.
-- `Scalar` everywhere else: a portable slicing-by-8 implementation.
+- `scalar` everywhere else: a portable slicing-by-8 implementation.
 
-On Raspberry Pi 5, the expected backend is `Aarch64Crc`. v0.1 uses the ARM CRC
+On Raspberry Pi 5, the expected backend is `aarch64-crc`. v0.1 uses the ARM CRC
 instructions. PMULL may be detected and reported by `info`, but PMULL is not
 used in v0.1.
 
@@ -171,7 +171,7 @@ Expected target facts:
 - `uname -a` reports `aarch64`.
 - `dpkg --print-architecture` reports `arm64`.
 - `/proc/cpuinfo` features include `crc32`.
-- `rpichecksum info` reports `crc32c_backend: Aarch64Crc`.
+- `rpichecksum info` reports `crc32c_backend: aarch64-crc`.
 - The release binary contains CRC instructions such as `crc32cx`, `crc32cw`,
   `crc32ch`, and `crc32cb`.
 

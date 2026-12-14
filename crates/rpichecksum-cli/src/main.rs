@@ -86,7 +86,7 @@ fn run() -> Result<(), CliError> {
 fn cmd_info() -> Result<(), CliError> {
     outln!("rpichecksum {VERSION}");
     outln!("arch: {}", env::consts::ARCH);
-    outln!("crc32c_backend: {:?}", backend());
+    outln!("crc32c_backend: {}", backend());
     outln!("backend_override: {}", environment_override());
     outln!("aarch64_crc: {}", yes_no(aarch64_crc_detected()));
     outln!("aarch64_pmull: {}", yes_no(aarch64_pmull_detected()));
@@ -466,8 +466,7 @@ fn median_duration(sorted: &[Duration]) -> Duration {
 
 fn print_bench_result(result: &BenchResult) -> Result<(), CliError> {
     outln!("case: {}", result.label);
-    outln!("backend: {:?}", result.backend);
-    outln!("backend_name: {}", result.backend.as_str());
+    outln!("backend: {}", result.backend);
     outln!("size: {}", result.size);
     outln!("iterations: {}", result.iterations);
     outln!("runs: {}", result.runs);
