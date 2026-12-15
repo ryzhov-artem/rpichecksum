@@ -1,0 +1,47 @@
+name: Published ARM64 binary on Amazon Linux 2023
+
+on:
+  workflow_dispatch:
+    inputs:
+      require_hardware:
+        description: Require the aarch64-crc backend in addition to a correct CRC
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    env:
+      IMAGE: docker.io/library/amazonlinux@sha256:435395df1c908b36e0f58140a33b150f9b5faa8c62e3f27a9f8dc050466a885f
+      REQUIRE_HARDWARE: ${{ inputs.require_hardware }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify the signed archive and extract the published package
+        shell: bash
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          work=$(mktemp -d "${RUNNER_TEMP}/rpichecksum.XXXXXX")
+          bash packaging/deb/fetch-published-arm64.sh "$work"
+          binary="$work/extracted/usr/bin/rpichecksum"
+          read -r sha _ < <(sha256sum "$binary")
+          printf 'BINARY=%s\nBINARY_SHA=%s\n' "$binary" "$sha" >> "$GITHUB_ENV"
+      - name: Run the verified binary in Amazon Linux 2023
+        shell: bash
+        run: |
+          arch=$(uname -m)
+          printf 'host_arch=%s\nimage=%s\n' "$arch" "$IMAGE"
+          [[ $arch == aarch64 ]]
+          docker pull --platform linux/arm64 "$IMAGE"
+          [[ $(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$IMAGE") == linux/arm64 ]]
+          docker run --rm -i --pull=never --platform linux/arm64 --network=none --read-only \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev --cap-drop=ALL --security-opt no-new-privileges \
+            --env RPICHECKSUM_BACKEND=auto \
+            --mount "type=bind,source=$BINARY,destination=/rpichecksum,readonly" \
+            --entrypoint /bin/bash "$IMAGE" -s -- "$BINARY_SHA" "$REQUIRE_HARDWARE" \
+            < packaging/deb/smoke-al2023.sh
