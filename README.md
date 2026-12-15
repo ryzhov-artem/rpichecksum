@@ -2,7 +2,7 @@
 
 `rpichecksum` is a Raspberry Pi optimized checksum and integrity CLI utility.
 
-Version 0.1.3 focuses on CRC32C checksums, a safe Rust API, a small CLI, and
+Version 0.1.4 focuses on CRC32C checksums, a safe Rust API, a small CLI, and
 simple local `.deb` packaging for arm64.
 
 ## What CRC32C Is
@@ -12,7 +12,7 @@ detecting accidental data corruption such as storage, transfer, or memory
 errors. It is not a cryptographic integrity mechanism and does not protect
 against malicious tampering.
 
-`rpichecksum` v0.1.3 does not implement a MAC. Keyed integrity with
+`rpichecksum` v0.1.4 does not implement a MAC. Keyed integrity with
 HMAC-SHA256 or BLAKE3 keyed mode is planned for v0.2.
 
 ## Backend
@@ -195,27 +195,27 @@ packaging/deb/build-deb.sh
 The package is written to:
 
 ```text
-dist/rpichecksum_0.1.3_arm64.deb
+dist/rpichecksum_0.1.4_arm64.deb
 ```
 
 Inspect it without installing:
 
 ```sh
-dpkg-deb -I dist/rpichecksum_0.1.3_arm64.deb
-dpkg-deb -c dist/rpichecksum_0.1.3_arm64.deb
-packaging/deb/smoke-install.sh --extract-only dist/rpichecksum_0.1.3_arm64.deb
+dpkg-deb -I dist/rpichecksum_0.1.4_arm64.deb
+dpkg-deb -c dist/rpichecksum_0.1.4_arm64.deb
+packaging/deb/smoke-install.sh --extract-only dist/rpichecksum_0.1.4_arm64.deb
 ```
 
 Install manually only when desired:
 
 ```sh
-sudo apt install ./dist/rpichecksum_0.1.3_arm64.deb
+sudo apt install ./dist/rpichecksum_0.1.4_arm64.deb
 ```
 
 For a real install/remove smoke test on a disposable target:
 
 ```sh
-sudo packaging/deb/smoke-install.sh --system dist/rpichecksum_0.1.3_arm64.deb
+sudo packaging/deb/smoke-install.sh --system dist/rpichecksum_0.1.4_arm64.deb
 ```
 
 ## AArch64 OpenWrt

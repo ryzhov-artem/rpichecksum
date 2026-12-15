@@ -344,7 +344,7 @@ For a separately authorized package pilot, stage the matching inspected `.ipk`
 and its checksum under `/tmp/rpichecksum-pilot`, then run:
 
 ```sh
-IPK=/tmp/rpichecksum-pilot/rpichecksum_0.1.3-1_aarch64_cortex-a72.ipk
+IPK=/tmp/rpichecksum-pilot/rpichecksum_0.1.4-1_aarch64_cortex-a72.ipk
 IPK_SHA256='REPLACE_WITH_REVIEWED_IPK_SHA256'
 printf '%s  %s\n' "$IPK_SHA256" "$IPK" | sha256sum -c -
 opkg install "$IPK"

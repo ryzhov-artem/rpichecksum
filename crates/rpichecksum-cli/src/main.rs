@@ -485,7 +485,7 @@ fn run_bench_case(
 /// the count is even.
 fn median_duration(sorted: &[Duration]) -> Duration {
     let middle = sorted.len() / 2;
-    if sorted.len().is_multiple_of(2) {
+    if sorted.len() & 1 == 0 {
         (sorted[middle - 1] + sorted[middle]) / 2
     } else {
         sorted[middle]

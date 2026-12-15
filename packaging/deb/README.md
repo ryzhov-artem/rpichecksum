@@ -24,19 +24,19 @@ The script:
 Inspect the package without installing:
 
 ```sh
-dpkg-deb -I dist/rpichecksum_0.1.3_arm64.deb
-dpkg-deb -c dist/rpichecksum_0.1.3_arm64.deb
+dpkg-deb -I dist/rpichecksum_0.1.4_arm64.deb
+dpkg-deb -c dist/rpichecksum_0.1.4_arm64.deb
 ```
 
 Run the safe smoke test. This extracts the package into a temporary directory
 and runs the packaged binary without touching the system installation:
 
 ```sh
-packaging/deb/smoke-install.sh --extract-only dist/rpichecksum_0.1.3_arm64.deb
+packaging/deb/smoke-install.sh --extract-only dist/rpichecksum_0.1.4_arm64.deb
 ```
 
 On a disposable Raspberry Pi target, run a real install/remove smoke test:
 
 ```sh
-sudo packaging/deb/smoke-install.sh --system dist/rpichecksum_0.1.3_arm64.deb
+sudo packaging/deb/smoke-install.sh --system dist/rpichecksum_0.1.4_arm64.deb
 ```
