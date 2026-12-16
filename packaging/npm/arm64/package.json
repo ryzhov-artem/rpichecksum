@@ -1,0 +1,25 @@
+{
+  "name": "@artemryzhov/rpichecksum-linux-arm64-gnu",
+  "version": "0.1.4",
+  "description": "CRC32C checksums and file manifests for Linux (linux-arm64-gnu)",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ryzhov-artem/rpichecksum.git",
+    "directory": "packaging/npm/arm64"
+  },
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "libc": [
+    "glibc"
+  ],
+  "files": [
+    "README.md",
+    "LICENSE-MIT",
+    "bin/rpichecksum"
+  ]
+}

@@ -1,0 +1,27 @@
+{
+  "name": "@artemryzhov/rpichecksum",
+  "version": "0.1.4",
+  "description": "CRC32C checksums and file manifests for Linux",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ryzhov-artem/rpichecksum.git",
+    "directory": "packaging/npm/launcher"
+  },
+  "engines": {
+    "node": "^22.15.0 || >=24.0.0"
+  },
+  "bin": {
+    "rpichecksum": "bin/rpichecksum.cjs"
+  },
+  "optionalDependencies": {
+    "@artemryzhov/rpichecksum-linux-arm64-gnu": "0.1.4",
+    "@artemryzhov/rpichecksum-linux-x64-gnu": "0.1.4"
+  },
+  "files": [
+    "README.md",
+    "LICENSE-MIT",
+    "launch.cjs",
+    "bin/rpichecksum.cjs"
+  ]
+}

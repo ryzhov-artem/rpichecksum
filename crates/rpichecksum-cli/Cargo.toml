@@ -5,10 +5,15 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+description = "CRC32C checksums and file manifests with runtime hardware detection"
+readme = "README.md"
+categories = ["command-line-utilities", "filesystem"]
+keywords = ["checksum", "crc32c", "cli"]
+include = ["/src/main.rs", "/tests/cli.rs", "/README.md", "/LICENSE-MIT"]
 
 [[bin]]
 name = "rpichecksum"
 path = "src/main.rs"
 
 [dependencies]
-rpichecksum-core = { path = "../rpichecksum-core" }
+rpichecksum-core = { path = "../rpichecksum-core", version = "=0.1.4" }

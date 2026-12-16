@@ -1,0 +1,71 @@
+name: Check registry candidates
+on:
+  workflow_dispatch:
+    inputs:
+      rpm_base:
+        description: HTTPS directory holding the verified 2023/{aarch64,x86_64} RPM copies
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04-arm
+            machine: aarch64
+            arch: arm64
+            image: docker.io/library/amazonlinux@sha256:435395df1c908b36e0f58140a33b150f9b5faa8c62e3f27a9f8dc050466a885f
+          - runner: ubuntu-24.04
+            machine: x86_64
+            arch: x64
+            image: docker.io/library/amazonlinux@sha256:cdee8dfdcc1859f9af250461dcae88bdb1a76bf0fa9c5ec6188755b0f131c040
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      MACHINE: ${{ matrix.machine }}
+      ARCH: ${{ matrix.arch }}
+      IMAGE: ${{ matrix.image }}
+      RUSTUP_TOOLCHAIN: '1.97.1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check native runner and Cargo archives
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$MACHINE"
+          test "$(node -p process.arch)" = "$ARCH"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          bash packaging/check-crates.sh
+      - name: Extract the archived RPM after verification
+        env:
+          RPM_BASE: ${{ inputs.rpm_base }}
+        run: |
+          set -euo pipefail
+          file="rpichecksum-0.1.4-1.amzn2023.$MACHINE.rpm"
+          mkdir "$RUNNER_TEMP/input"
+          curl -fsS --proto '=https' --retry 2 -o "$RUNNER_TEMP/input/release.rpm" -- "$RPM_BASE/2023/$MACHINE/$file"
+          cp packaging/npm/extract.sh "$RUNNER_TEMP/input/"
+          docker run --rm -v "$RUNNER_TEMP/input:/work" -w /work "$IMAGE" bash -ec '
+            dnf -qy --setopt=install_weak_deps=False install cpio
+            bash extract.sh release.rpm extracted'
+          bash packaging/npm/pack.sh "$RUNNER_TEMP/fixture/packs" "$ARCH" "$RUNNER_TEMP/input/extracted/usr/bin"
+      - name: Pack launcher and install via a loopback npm registry in clean AL2023
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/fixture"
+          bash packaging/npm/pack.sh "$dir/packs"
+          cp packaging/npm/{test-install,acceptance}.cjs "$dir/"
+          docker run --rm --tmpfs /tmp:exec,mode=1777 -v "$dir:/fixture:ro" "$IMAGE" bash -ec '
+            dnf -qy --setopt=install_weak_deps=False install nodejs22 nodejs22-npm tar gzip util-linux
+            cd /tmp
+            uname -m
+            rpm -q glibc nodejs22 nodejs22-npm
+            export HOME=/tmp AWS_EC2_METADATA_DISABLED=true
+            exec setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs \
+              node /fixture/test-install.cjs /fixture/packs'

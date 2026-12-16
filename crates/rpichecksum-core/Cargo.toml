@@ -6,6 +6,11 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 build = "build.rs"
+description = "CRC32C with incremental updates and runtime Arm CRC and SSE4.2 dispatch"
+readme = "README.md"
+categories = ["algorithms"]
+keywords = ["checksum", "crc32c", "castagnoli"]
+include = ["/src/lib.rs", "/build.rs", "/c/*.c", "/c/*.h", "/README.md", "/LICENSE-MIT"]
 
 [lib]
 name = "rpichecksum_core"
