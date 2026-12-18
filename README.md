@@ -1,9 +1,26 @@
 # rpichecksum
 
-`rpichecksum` is a Raspberry Pi optimized checksum and integrity CLI utility.
+`rpichecksum` computes CRC32C checksums and verifies file manifests.
 
-Version 0.1.4 focuses on CRC32C checksums, a safe Rust API, a small CLI, and
-simple local `.deb` packaging for arm64.
+## Choose a package
+
+| Goal | Install | What you get |
+| --- | --- | --- |
+| Run the CLI in a Node.js project | [`npm install @artemryzhov/rpichecksum`](https://www.npmjs.com/package/@artemryzhov/rpichecksum) | A prebuilt Linux CLI for ARM64 or x64, with no JavaScript API. |
+| Build the CLI from source | [`cargo install --locked rpichecksum-cli`](https://crates.io/crates/rpichecksum-cli) | The same `rpichecksum` command. |
+| Compute CRC32C in Rust | [`cargo add rpichecksum-core`](https://crates.io/crates/rpichecksum-core) | A library for whole buffers and incremental checksums. |
+
+Both Cargo builds need a C compiler. For system-wide installation, see the
+[signed Debian and Amazon Linux packages](https://apt.ryzhov.website/).
+
+The npm package requires glibc 2.34+ and Node.js `^22.15.0 || >=24.0.0`.
+Keep optional dependencies enabled so npm installs the matching binary
+automatically. In CI, run the installed command and verify the checksum.
+
+```sh
+./node_modules/.bin/rpichecksum info
+printf %s 123456789 | ./node_modules/.bin/rpichecksum crc32c - | grep '^e3069283 '
+```
 
 ## What CRC32C Is
 
@@ -238,4 +255,3 @@ inspect it. SDK requirements and hardware-family settings are documented in
 - v0.3 snapshot/manifest signing.
 - v0.4 optional systemd timer for periodic directory verification.
 - v0.5 PMULL-based experiments if there is a justified algorithmic use.
-- v0.6 APT publication after package format stabilizes.
